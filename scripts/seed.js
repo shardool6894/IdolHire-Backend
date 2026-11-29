@@ -118,7 +118,6 @@ const sequences = [
   {
     name: "Aptitude: Quantitative, Logical & Verbal",
     domain: "Aptitude",
-    typeOfInterview: "Aptitude",
     questions: [
       mcq(
         "Quantitative",

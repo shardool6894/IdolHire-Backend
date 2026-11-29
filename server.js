@@ -52,7 +52,13 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
-app.use(express.json({ limit: "10kb" }));
+// 4000 characters of non-ASCII text can be ~12 KB once encoded, so 10kb was too tight for answers.
+app.use(express.json({ limit: "32kb" }));
+// Express 5 leaves req.body undefined when a request has no JSON body; handlers destructure it.
+app.use((req, res, next) => {
+  req.body ??= {};
+  next();
+});
 app.use(cookieParser());
 
 // ---------- routes ----------
@@ -72,6 +78,9 @@ app.use((req, res) => res.status(404).json({ error: "Not found" }));
 app.use((err, req, res, next) => {
   if (err.type === "entity.parse.failed") {
     return res.status(400).json({ error: "Invalid JSON body" });
+  }
+  if (err.type === "entity.too.large") {
+    return res.status(413).json({ error: "That request is too large" });
   }
   console.error(err);
   res.status(500).json({ error: isProd ? "Something went wrong" : err.message });

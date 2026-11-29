@@ -1,7 +1,7 @@
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const ai = require("../services/aiService");
-const { sequenceMatchesType } = require("../config/interviewTypes");
+const { sequenceMatchesType, isAptitude } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 // Network lag / slow clocks: accept an action that lands this long after expiry.
@@ -53,19 +53,44 @@ async function loadActiveAttempt(req, res) {
     return null;
   }
   const assessment = await Assessment.findById(attempt.assessment).populate("questionSequence");
+  if (!assessment?.questionSequence) {
+    res.status(404).json({ error: "This assessment is no longer available" });
+    return null;
+  }
   const questions = assessment.questionSequence.questions;
   const current = attempt.answers.length;
   if (current >= questions.length) {
     res.status(409).json({ error: "All stages are already answered" });
     return null;
   }
-  return { attempt, sequence: assessment.questionSequence, questions, current };
+  return {
+    attempt,
+    sequence: assessment.questionSequence,
+    questions,
+    current,
+    typeOfInterview: assessment.typeOfInterview,
+  };
 }
 
 // Grades one answered stage through the AI service and stores the result. The filter makes it a
 // no-op if that stage already has a score (e.g. the timer's final submit racing an in-flight save).
-async function gradeStage(attempt, questions, stage) {
+// Multiple choice: the stored answer is the picked option's index as a string. No AI involved.
+function gradeMultipleChoice(question, answer) {
+  const picked = Number(answer);
+  const correct = Number.isInteger(picked) && picked === question.correctIndex;
+  return { score: correct ? 1 : 0, rationale: correct ? "Correct." : "Incorrect." };
+}
+
+async function gradeStage(attempt, questions, stage, typeOfInterview) {
   const question = questions[stage];
+  if (isAptitude(typeOfInterview)) {
+    const { score, rationale } = gradeMultipleChoice(question, attempt.answers[stage]);
+    await Attempt.updateOne(
+      { _id: attempt._id, "evaluations.stage": { $ne: stage } },
+      { $push: { evaluations: { stage, score, rationale } } }
+    );
+    return;
+  }
   const previous = attempt.evaluations
     .filter((e) => e.stage < stage)
     .map((e) => ({ stage: e.stage, axis: questions[e.stage]?.axis, score: e.score, rationale: e.rationale }));
@@ -83,11 +108,12 @@ async function gradeAndSummarize(attemptId) {
   let attempt = await Attempt.findById(attemptId);
   const assessment = await Assessment.findById(attempt.assessment).populate("questionSequence");
   const questions = assessment.questionSequence.questions;
+  const aptitude = isAptitude(assessment.typeOfInterview);
 
   for (let stage = 0; stage < attempt.answers.length; stage++) {
     if (attempt.evaluations.some((e) => e.stage === stage)) continue;
     try {
-      await gradeStage(attempt, questions, stage);
+      await gradeStage(attempt, questions, stage, assessment.typeOfInterview);
       attempt = await Attempt.findById(attemptId);
     } catch (err) {
       console.error(`Grading stage ${stage} failed at submit: ${err.message}`);
@@ -96,7 +122,16 @@ async function gradeAndSummarize(attemptId) {
   }
 
   const graded = [...attempt.evaluations].sort((a, b) => a.stage - b.stage);
-  if (graded.length > 0 && !attempt.overallFeedback) {
+
+  // Aptitude has no AI summary: the closing line is just the tally.
+  if (aptitude && !attempt.overallFeedback) {
+    const correct = graded.reduce((sum, e) => sum + e.score, 0);
+    const overallFeedback = `You answered ${correct} of ${questions.length} questions correctly.`;
+    await Attempt.updateOne({ _id: attemptId }, { $set: { overallFeedback } });
+    attempt = await Attempt.findById(attemptId);
+  }
+
+  if (!aptitude && graded.length > 0 && !attempt.overallFeedback) {
     try {
       const summary = await ai.finalizeSession({
         stages: graded.map((e) => ({ stage: e.stage, axis: questions[e.stage]?.axis, score: e.score, rationale: e.rationale })),
@@ -145,6 +180,18 @@ exports.joinAssessment = async (req, res, next) => {
       });
     }
 
+    if (
+      isAptitude(assessment.typeOfInterview) &&
+      !assessment.questionSequence.questions.every(
+        (q) => Array.isArray(q.options) && Number.isInteger(q.correctIndex) && q.correctIndex < q.options.length
+      )
+    ) {
+      console.error(`Assessment ${assessment._id} is an aptitude test with a question missing options or a correct answer`);
+      return res.status(409).json({
+        error: "This assessment is misconfigured. Please ask the recruiter to create a new one.",
+      });
+    }
+
     let attempt = await Attempt.findOne({ assessment: assessment._id, candidate: req.user._id });
 
     if (!attempt) {
@@ -167,8 +214,15 @@ exports.joinAssessment = async (req, res, next) => {
     if (attempt.submittedAt) {
       return res.status(409).json({ error: "You have already submitted this assessment" });
     }
-    if (new Date() > attempt.expiresAt.getTime() + SUBMIT_GRACE_MS) {
-      return res.status(403).json({ error: "Time is up for this assessment" });
+    if (Date.now() > attempt.expiresAt.getTime() + SUBMIT_GRACE_MS) {
+      // The candidate's browser never sent the final submit (closed tab, lost connection). Finalize
+      // now so the recruiter sees a completed attempt and the answers already given still get graded.
+      const closed = await Attempt.findOneAndUpdate(
+        { _id: attempt._id, submittedAt: { $exists: false } },
+        { $set: { submittedAt: attempt.expiresAt } }
+      );
+      if (closed) gradeAndSummarize(attempt._id).catch((err) => console.error(`Late finalize failed: ${err.message}`));
+      return res.status(409).json({ error: "Time is up. The answers you gave were submitted automatically." });
     }
     return res.json(attemptPayload(attempt, assessment));
   } catch (err) {
@@ -182,7 +236,10 @@ exports.askHelperHint = async (req, res, next) => {
   try {
     const loaded = await loadActiveAttempt(req, res);
     if (!loaded) return;
-    const { attempt, sequence, questions, current } = loaded;
+    const { attempt, sequence, questions, current, typeOfInterview } = loaded;
+    if (isAptitude(typeOfInterview)) {
+      return res.status(403).json({ error: "The Helper isn't available in aptitude tests" });
+    }
 
     const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
     if (!message) return res.status(400).json({ error: "Type a question for the Helper" });
@@ -243,7 +300,10 @@ exports.lockHelper = async (req, res, next) => {
   try {
     const loaded = await loadActiveAttempt(req, res);
     if (!loaded) return;
-    const { attempt, current } = loaded;
+    const { attempt, current, typeOfInterview } = loaded;
+    if (isAptitude(typeOfInterview)) {
+      return res.status(403).json({ error: "The Helper isn't available in aptitude tests" });
+    }
 
     await Attempt.updateOne({ _id: attempt._id, submittedAt: { $exists: false } }, { $addToSet: { lockedStages: current } });
     res.json({ locked: true });
@@ -258,7 +318,7 @@ exports.saveAnswer = async (req, res, next) => {
   try {
     const loaded = await loadActiveAttempt(req, res);
     if (!loaded) return;
-    const { attempt, questions, current } = loaded;
+    const { attempt, questions, current, typeOfInterview } = loaded;
 
     const { questionIndex, answer } = req.body;
     if (questionIndex !== current) {
@@ -268,6 +328,13 @@ exports.saveAnswer = async (req, res, next) => {
     if (!text) return res.status(400).json({ error: "Write an answer before submitting" });
     if (text.length > MAX_ANSWER_CHARS) {
       return res.status(400).json({ error: `Answers can be at most ${MAX_ANSWER_CHARS} characters` });
+    }
+    if (isAptitude(typeOfInterview)) {
+      const picked = Number(text);
+      const optionCount = questions[current].options?.length ?? 0;
+      if (!/^\d+$/.test(text) || picked >= optionCount) {
+        return res.status(400).json({ error: "Pick one of the options" });
+      }
     }
 
     // `$size: current` makes this atomic: it only applies if exactly the earlier stages are
@@ -283,7 +350,7 @@ exports.saveAnswer = async (req, res, next) => {
     // already safely saved, so if grading fails the candidate carries on and it's retried at submit.
     let graded = true;
     try {
-      await gradeStage(await Attempt.findById(attempt._id), questions, current);
+      await gradeStage(await Attempt.findById(attempt._id), questions, current, typeOfInterview);
     } catch (err) {
       graded = false;
       console.error(`Grading stage ${current} failed: ${err.message}`);
@@ -304,14 +371,15 @@ exports.submitAttempt = async (req, res, next) => {
     const attempt = await Attempt.findOne({ _id: req.params.id, candidate: req.user._id });
     if (!attempt) return res.status(404).json({ error: "Attempt not found" });
     if (attempt.submittedAt) return res.status(409).json({ error: "Already submitted" });
-    if (Date.now() > attempt.expiresAt.getTime() + SUBMIT_GRACE_MS) {
-      return res.status(403).json({ error: "Time is up for this assessment" });
-    }
+
+    // Past the deadline no new answers are accepted (see loadActiveAttempt), but finalizing is always
+    // allowed so the attempt can't be left "expired" and ungraded. A late submit is stamped at the deadline.
+    const submittedAt = new Date(Math.min(Date.now(), attempt.expiresAt.getTime()));
 
     // Conditional update so two simultaneous submits can't both win.
     const saved = await Attempt.findOneAndUpdate(
       { _id: attempt._id, submittedAt: { $exists: false } },
-      { $set: { submittedAt: new Date() } }
+      { $set: { submittedAt } }
     );
     if (!saved) return res.status(409).json({ error: "Already submitted" });
 

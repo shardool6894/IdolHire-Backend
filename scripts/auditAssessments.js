@@ -45,7 +45,7 @@ async function main() {
 
   // Sequences that no interview type can use, so recruiters never see them.
   const QuestionSequence = mongoose.model("QuestionSequence");
-  const orphaned = await QuestionSequence.find({ domain: { $nin: ["SDE", "Manufacturing"] } }).select("name domain");
+  const orphaned = await QuestionSequence.find({ domain: { $nin: ["SDE", "Manufacturing", "Aptitude"] } }).select("name domain");
   if (orphaned.length) {
     console.log(`\nNote: ${orphaned.length} sequence(s) have a domain neither interview type can select:`);
     orphaned.forEach((s) => console.log(`  - "${s.name}" (domain "${s.domain ?? "none"}")`));

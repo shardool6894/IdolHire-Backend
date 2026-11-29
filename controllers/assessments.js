@@ -2,11 +2,10 @@ const crypto = require("crypto");
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const QuestionSequence = require("../models/questionSequence");
-const { isInterviewType, domainFor, sequenceMatchesType } = require("../config/interviewTypes");
+const { isInterviewType, domainFor, sequenceMatchesType, maxScorePerStage } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 const MAX_MINUTES = 480;
-const MAX_STAGE_SCORE = 5; // the AI service scores each stage 0-5
 
 // No 0/O/1/I so tokens are easy to read out loud. 32 characters, so
 // `byte % 32` has no modulo bias.
@@ -44,13 +43,12 @@ async function findOwned(req) {
 
 // ---------- controllers (recruiter only) ----------
 
-// GET /api/question-sequences?typeOfInterview=SDE|Non-SDE
+// GET /api/question-sequences?typeOfInterview=SDE|Non-SDE|Aptitude
 // The type is required: a missing or unknown value used to fall through to "return every
 // sequence", which is how recruiters ended up picking questions from the wrong domain.
 exports.listQuestionSequences = async (req, res, next) => {
   try {
     const { typeOfInterview } = req.query;
-    const filter = {};
     if (!isInterviewType(typeOfInterview)) {
       return res.status(400).json({ error: "Pick an interview type" });
     }
@@ -154,7 +152,8 @@ exports.getResults = async (req, res, next) => {
       .sort({ createdAt: -1 });
 
     const now = new Date();
-    const total = assessment.questionSequence.questions.length;
+    const total = assessment.questionSequence?.questions.length ?? 0;
+    const perStage = maxScorePerStage(assessment.typeOfInterview);
     res.json({
       assessment: assessment.toPublic(),
       results: attempts.map((a) => ({
@@ -165,7 +164,7 @@ exports.getResults = async (req, res, next) => {
         answered: a.answers.length,
         total,
         score: totalScore(a),
-        maxScore: total * MAX_STAGE_SCORE,
+        maxScore: total * perStage,
         startedAt: a.startedAt,
         submittedAt: a.submittedAt,
       })),
@@ -189,7 +188,8 @@ exports.getAttemptDetail = async (req, res, next) => {
     );
     if (!attempt) return res.status(404).json({ error: "Attempt not found" });
 
-    const questions = assessment.questionSequence.questions;
+    const questions = assessment.questionSequence?.questions ?? [];
+    const perStage = maxScorePerStage(assessment.typeOfInterview);
     res.json({
       attempt: {
         id: attempt._id,
@@ -199,7 +199,7 @@ exports.getAttemptDetail = async (req, res, next) => {
         answered: attempt.answers.length,
         total: questions.length,
         score: totalScore(attempt),
-        maxScore: questions.length * MAX_STAGE_SCORE,
+        maxScore: questions.length * perStage,
         overallFeedback: attempt.overallFeedback ?? null,
         aiSteeringScore: attempt.aiSteeringScore ?? null,
         aiSteeringRationale: attempt.aiSteeringRationale ?? null,
@@ -210,13 +210,25 @@ exports.getAttemptDetail = async (req, res, next) => {
       // and how they used the Helper on it.
       responses: questions.map((q, i) => {
         const evaluation = attempt.evaluations.find((e) => e.stage === i);
+        const isMultipleChoice = Array.isArray(q.options) && q.options.length > 0;
+        const raw = attempt.answers[i];
+        // For multiple choice the stored answer is the picked option's index.
+        const pickedIndex = isMultipleChoice && raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : null;
         return {
           prompt: q.prompt,
           guidance: q.guidance ?? null,
           axis: q.axis ?? null,
           options: q.options ?? null,
+          // Recruiter-only: this endpoint is behind requireRole("recruiter") and ownership checks.
+          correctIndex: isMultipleChoice ? (q.correctIndex ?? null) : null,
+          pickedIndex,
+          autoGraded: isMultipleChoice,
+          maxScore: perStage,
           trapClaim: q.trapClaim ?? null,
-          answer: attempt.answers[i] ?? null,
+          answer:
+            isMultipleChoice && pickedIndex !== null
+              ? `${String.fromCharCode(65 + pickedIndex)}. ${q.options[pickedIndex] ?? ""}`
+              : (raw ?? null),
           score: evaluation?.score ?? null,
           rationale: evaluation?.rationale ?? null,
           helper: attempt.helperMessages
