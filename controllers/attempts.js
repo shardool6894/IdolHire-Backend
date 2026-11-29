@@ -487,9 +487,20 @@ exports.logProctorEvent = async (req, res, next) => {
     if (typeof type !== "string" || !ProctorEvent.TYPES.includes(type)) {
       return res.status(400).json({ error: "Unknown event type" });
     }
+    // "Window regained focus" isn't a violation and older clients sent it on every focus. Not stored.
+    if (type === "window_focus") return res.status(200).json({ ok: true });
     const attempt = await Attempt.findOne({ _id: req.params.id, candidate: req.user._id }).select("_id submittedAt");
     if (!attempt) return res.status(404).json({ error: "Attempt not found" });
     if (attempt.submittedAt) return res.status(200).json({ ok: true }); // test is over: nothing to flag
+    // One absence can fire both a blur and a tab switch: keep the first within 3 seconds.
+    if (type === "tab_switch" || type === "window_blur") {
+      const recent = await ProctorEvent.exists({
+        attempt: attempt._id,
+        type: { $in: ["tab_switch", "window_blur"] },
+        at: { $gt: new Date(Date.now() - 3000) },
+      });
+      if (recent) return res.status(200).json({ ok: true });
+    }
     await logEvent({ userId: req.user._id, attemptId: attempt._id, type, details, meta, at, req });
     res.status(201).json({ ok: true });
   } catch (err) {

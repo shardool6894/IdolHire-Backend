@@ -254,7 +254,7 @@ exports.getResults = async (req, res, next) => {
     const flagCounts = Object.fromEntries(
       (
         await ProctorEvent.aggregate([
-          { $match: { attempt: { $in: attempts.map((a) => a._id) } } },
+          { $match: { attempt: { $in: attempts.map((a) => a._id) }, type: { $ne: "window_focus" } } },
           { $group: { _id: "$attempt", n: { $sum: 1 } } },
         ])
       ).map((r) => [String(r._id), r.n])
@@ -308,7 +308,7 @@ exports.getAttemptDetail = async (req, res, next) => {
 
     const questions = assessment.effectiveQuestions();
     const perStage = maxScorePerStage(assessment.typeOfInterview);
-    const proctorEvents = (await ProctorEvent.find({ attempt: attempt._id }).sort({ at: 1 }).limit(1000)).map((e) => ({
+    const proctorEvents = (await ProctorEvent.find({ attempt: attempt._id, type: { $ne: "window_focus" } }).sort({ at: 1 }).limit(1000)).map((e) => ({
       type: e.type,
       at: e.at,
       userId: String(e.user),
@@ -414,7 +414,7 @@ async function loadStudentRows(assessment) {
   const flagCounts = Object.fromEntries(
     (
       await ProctorEvent.aggregate([
-        { $match: { attempt: { $in: attempts.map((a) => a._id) } } },
+        { $match: { attempt: { $in: attempts.map((a) => a._id) }, type: { $ne: "window_focus" } } },
         { $group: { _id: "$attempt", n: { $sum: 1 } } },
       ])
     ).map((r) => [String(r._id), r.n])
