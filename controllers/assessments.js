@@ -2,6 +2,8 @@ const crypto = require("crypto");
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const QuestionSequence = require("../models/questionSequence");
+const CandidateProfile = require("../models/candidateProfile");
+const { sendResume, apiUrl } = require("../services/resume");
 const { isInterviewType, domainFor, sequenceMatchesType, maxScorePerStage } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
@@ -151,6 +153,13 @@ exports.getResults = async (req, res, next) => {
       .populate("candidate", "email name")
       .sort({ createdAt: -1 });
 
+    // Profile summaries for the list. resume.data is not selected, only whether a resume exists.
+    const candidateIds = attempts.map((a) => a.candidate?._id).filter(Boolean);
+    const profiles = await CandidateProfile.find({ user: { $in: candidateIds } }).select(
+      "user headline location resume.filename"
+    );
+    const profileByUser = new Map(profiles.map((p) => [String(p.user), p]));
+
     const now = new Date();
     const total = assessment.questionSequence?.questions.length ?? 0;
     const perStage = maxScorePerStage(assessment.typeOfInterview);
@@ -160,6 +169,9 @@ exports.getResults = async (req, res, next) => {
         id: a._id,
         email: a.candidate?.email ?? "(deleted user)",
         name: a.candidate?.name,
+        headline: profileByUser.get(String(a.candidate?._id))?.headline || null,
+        location: profileByUser.get(String(a.candidate?._id))?.location || null,
+        hasResume: !!profileByUser.get(String(a.candidate?._id))?.resume?.filename,
         status: attemptStatus(a, now),
         answered: a.answers.length,
         total,
@@ -188,9 +200,14 @@ exports.getAttemptDetail = async (req, res, next) => {
     );
     if (!attempt) return res.status(404).json({ error: "Attempt not found" });
 
+    // The candidate's profile is visible here because they joined this recruiter's assessment.
+    const profile = attempt.candidate ? await CandidateProfile.findOne({ user: attempt.candidate._id }) : null;
+    const resumeUrl = apiUrl(req, `/api/assessments/${assessment._id}/results/${attempt._id}/resume`);
+
     const questions = assessment.questionSequence?.questions ?? [];
     const perStage = maxScorePerStage(assessment.typeOfInterview);
     res.json({
+      profile: profile ? profile.toPublic({ resumeUrl }) : null,
       attempt: {
         id: attempt._id,
         email: attempt.candidate?.email ?? "(deleted user)",
@@ -237,6 +254,27 @@ exports.getAttemptDetail = async (req, res, next) => {
         };
       }),
     });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// GET /api/assessments/:id/results/:attemptId/resume
+// Only the recruiter who owns the assessment can download a resume of someone who attempted it.
+exports.getCandidateResume = async (req, res, next) => {
+  try {
+    const assessment = await findOwned(req);
+    if (!assessment || !OBJECT_ID_RE.test(req.params.attemptId)) {
+      return res.status(404).json({ error: "Resume not found" });
+    }
+    const attempt = await Attempt.findOne({ _id: req.params.attemptId, assessment: assessment._id }).select(
+      "candidate"
+    );
+    if (!attempt) return res.status(404).json({ error: "Resume not found" });
+
+    const profile = await CandidateProfile.findOne({ user: attempt.candidate }).select("+resume.data");
+    if (!profile?.resume?.data) return res.status(404).json({ error: "Resume not found" });
+    sendResume(res, profile.resume);
   } catch (err) {
     next(err);
   }

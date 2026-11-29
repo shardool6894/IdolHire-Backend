@@ -23,6 +23,7 @@ const questionSequenceRoutes = require("./routes/questionSequences");
 const assessmentRoutes = require("./routes/assessments");
 const attemptRoutes = require("./routes/attempts");
 const sandboxRoutes = require("./routes/sandbox");
+const candidateRoutes = require("./routes/candidates");
 
 const PORT = process.env.PORT || 8000;
 const isProd = process.env.NODE_ENV === "production";
@@ -71,6 +72,7 @@ app.use("/api/question-sequences", questionSequenceRoutes);
 app.use("/api/assessments", assessmentRoutes);
 app.use("/api/attempts", attemptRoutes);
 app.use("/api/sandbox", sandboxRoutes);
+app.use("/api/candidates", candidateRoutes);
 // ---------- 404 + error handling ----------
 app.use((req, res) => res.status(404).json({ error: "Not found" }));
 

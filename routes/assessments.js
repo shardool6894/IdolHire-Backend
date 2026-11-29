@@ -5,6 +5,7 @@ const {
   updateAssessmentStatus,
   getResults,
   getAttemptDetail,
+  getCandidateResume,
 } = require("../controllers/assessments");
 const { requireAuth, requireRole } = require("../middleware/auth");
 
@@ -18,5 +19,6 @@ router.post("/", createAssessment);
 router.patch("/:id", updateAssessmentStatus);
 router.get("/:id/results", getResults);
 router.get("/:id/results/:attemptId", getAttemptDetail);
+router.get("/:id/results/:attemptId/resume", getCandidateResume);
 
 module.exports = router;
