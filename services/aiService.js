@@ -1,5 +1,5 @@
 // Client for the separate Python AI service (the idolHire-AI repo).
-// Needs AI_SERVICE_URL (e.g. http://localhost:8001) and AI_SERVICE_KEY (must match the service's).
+// Needs AI_SERVICE_URL (e.g. http://localhost:8100) and AI_SERVICE_KEY (must match the service's).
 // Every error thrown here has a user-safe `message` and an HTTP `status` for the controller to relay.
 
 const TIMEOUT_MS = { helper: 30_000, evaluate: 90_000, finalize: 90_000 };

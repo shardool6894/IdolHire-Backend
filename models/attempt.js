@@ -33,6 +33,8 @@ const attemptSchema = new mongoose.Schema(
     // final, so this array only ever grows and `answers.length` is the current stage.
     answers: { type: [String], default: [] },
     // Stages where the Helper is locked (the candidate clicked "I'm ready to answer" or answered).
+    // Stages the candidate chose to skip: stored as an empty answer, scored 0 without calling the AI.
+    skippedStages: { type: [Number], default: [] },
     lockedStages: { type: [Number], default: [] },
     helperMessages: { type: [helperMessageSchema], default: [] },
     // Stages where the candidate actually asked the Helper something (only ever AI-enabled stages).
