@@ -3,6 +3,7 @@ const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const QuestionSequence = require("../models/questionSequence");
 const User = require("../models/user");
+const ProctorEvent = require("../models/proctorEvent");
 const { sendResume, apiUrl } = require("../services/resume");
 const {
   isInterviewType, domainFor, sequenceMatchesType, maxScorePerStage,
@@ -200,6 +201,14 @@ exports.getResults = async (req, res, next) => {
       .populate("candidate", "email name profile.headline profile.location profile.resume.filename")
       .sort({ createdAt: -1 });
 
+    const flagCounts = Object.fromEntries(
+      (
+        await ProctorEvent.aggregate([
+          { $match: { attempt: { $in: attempts.map((a) => a._id) } } },
+          { $group: { _id: "$attempt", n: { $sum: 1 } } },
+        ])
+      ).map((r) => [String(r._id), r.n])
+    );
     const now = new Date();
     const effective = assessment.effectiveQuestions();
     const total = effective.length;
@@ -221,6 +230,7 @@ exports.getResults = async (req, res, next) => {
         breakdown: splitBreakdown(a, effective, assessment.typeOfInterview),
         startedAt: a.startedAt,
         submittedAt: a.submittedAt,
+        flagCount: flagCounts[String(a._id)] ?? 0,
       })),
     });
   } catch (err) {
@@ -248,7 +258,14 @@ exports.getAttemptDetail = async (req, res, next) => {
 
     const questions = assessment.effectiveQuestions();
     const perStage = maxScorePerStage(assessment.typeOfInterview);
+    const proctorEvents = (await ProctorEvent.find({ attempt: attempt._id }).sort({ at: 1 }).limit(1000)).map((e) => ({
+      type: e.type,
+      at: e.at,
+      userId: String(e.user),
+      details: e.details || null,
+    }));
     res.json({
+      proctorEvents,
       profile: candidate?.profile ? candidate.profileToPublic({ resumeUrl }) : null,
       attempt: {
         id: attempt._id,

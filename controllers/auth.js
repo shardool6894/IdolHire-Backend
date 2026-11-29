@@ -2,7 +2,9 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { OAuth2Client } = require("google-auth-library");
 const User = require("../models/user");
-const { COOKIE_NAME } = require("../middleware/auth");
+const crypto = require("crypto");
+const { COOKIE_NAME, SESSION_IDLE_MS } = require("../middleware/auth");
+const { logEvent } = require("../services/proctor");
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -30,8 +32,40 @@ const cookieBase = {
 // Body values must be plain strings, otherwise {"email": {"$gt": ""}} becomes a NoSQL injection.
 const isString = (v) => typeof v === "string";
 
-function startSession(res, user, status = 200) {
-  const token = jwt.sign({ sub: user.id, role: user.role }, process.env.JWT_SECRET, {
+// Candidates get exactly one live session. The claim is atomic: it only succeeds if the account has no
+// session, or the existing one has been idle past SESSION_IDLE_MS, or the request carries that very session
+// (same browser signing in again). Otherwise the login is refused and logged.
+async function startSession(req, res, user, status = 200) {
+  const sid = crypto.randomUUID();
+  if (user.role === "candidate") {
+    let currentSid = null;
+    try {
+      currentSid = jwt.verify(req.cookies?.[COOKIE_NAME] || "", process.env.JWT_SECRET, { algorithms: ["HS256"] }).sid;
+    } catch {
+      /* no/invalid cookie */
+    }
+    const cutoff = new Date(Date.now() - SESSION_IDLE_MS);
+    const claimed = await User.findOneAndUpdate(
+      {
+        _id: user._id,
+        $or: [
+          { "session.id": { $exists: false } },
+          { "session.id": null },
+          { "session.lastSeenAt": { $lt: cutoff } },
+          ...(currentSid ? [{ "session.id": currentSid }] : []),
+        ],
+      },
+      { $set: { session: { id: sid, lastSeenAt: new Date() } } }
+    );
+    if (!claimed) {
+      await logEvent({ userId: user._id, type: "multiple_login_attempt", details: "Login refused: account already has an active session", req });
+      return res.status(409).json({
+        error: "This account is already signed in on another device or browser. Only one active session is allowed.",
+        code: "SESSION_ACTIVE",
+      });
+    }
+  }
+  const token = jwt.sign({ sub: user.id, role: user.role, sid }, process.env.JWT_SECRET, {
     algorithm: "HS256",
     expiresIn: `${SESSION_DAYS}d`,
   });
@@ -82,7 +116,7 @@ exports.register = async (req, res, next) => {
       authProvider: "local",
     });
 
-    return startSession(res, user, 201);
+    return startSession(req, res, user, 201);
   } catch (err) {
     // Two simultaneous signups with the same email: the unique index catches the loser.
     if (err.code === 11000) {
@@ -112,7 +146,7 @@ exports.login = async (req, res, next) => {
     }
     if (user.role !== role) return wrongRole(res, user.role);
 
-    return startSession(res, user);
+    return startSession(req, res, user);
   } catch (err) {
     next(err);
   }
@@ -158,7 +192,7 @@ exports.googleAuth = async (req, res, next) => {
         role,
         authProvider: "google",
       });
-      return startSession(res, user, 201);
+      return startSession(req, res, user, 201);
     }
 
     if (user.role !== role) return wrongRole(res, user.role);
@@ -175,7 +209,7 @@ exports.googleAuth = async (req, res, next) => {
       await user.save();
     }
 
-    return startSession(res, user);
+    return startSession(req, res, user);
   } catch (err) {
     if (err.code === 11000) {
       return res.status(409).json({ error: "Account already exists, please try again" });
@@ -188,7 +222,13 @@ exports.googleAuth = async (req, res, next) => {
 exports.me = (req, res) => res.json({ user: req.user.toPublic() });
 
 // POST /api/auth/logout
-exports.logout = (req, res) => {
+exports.logout = async (req, res) => {
+  try {
+    const payload = jwt.verify(req.cookies?.[COOKIE_NAME] || "", process.env.JWT_SECRET, { algorithms: ["HS256"] });
+    if (payload.sid) await User.updateOne({ _id: payload.sub, "session.id": payload.sid }, { $unset: { session: "" } });
+  } catch {
+    /* not signed in: nothing to release */
+  }
   res.clearCookie(COOKIE_NAME, cookieBase);
   res.json({ message: "Logged out" });
 };

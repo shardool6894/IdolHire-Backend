@@ -68,6 +68,12 @@ const userSchema = new mongoose.Schema(
     authProvider: { type: String, enum: ["local", "google"], required: true },
     // Candidates only. Absent until they save their profile or upload a resume.
     profile: { type: profileSchema, default: undefined },
+    // Candidates may only have one live session. `id` is embedded in the JWT; `lastSeenAt` is bumped on
+    // every authenticated request/heartbeat. A session with no activity for a while is considered dead.
+    session: {
+      id: { type: String },
+      lastSeenAt: { type: Date },
+    },
   },
   { timestamps: true }
 );

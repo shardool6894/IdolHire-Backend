@@ -1,6 +1,6 @@
 const express = require("express");
 const rateLimit = require("express-rate-limit");
-const { joinAssessment, askHelperHint, lockHelper, saveAnswer, submitAttempt } = require("../controllers/attempts");
+const { joinAssessment, askHelperHint, lockHelper, saveAnswer, submitAttempt, logProctorEvent } = require("../controllers/attempts");
 const { requireAuth, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
@@ -24,6 +24,14 @@ const helperLimiter = rateLimit({
   message: { error: "You're asking the Helper too quickly. Wait a moment." },
 });
 
+// Generous cap: tab switches and clipboard use can be frequent, but this stops log flooding.
+const proctorLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  keyGenerator: (req) => String(req.user._id),
+  message: { error: "Too many events" },
+});
+
 router.use(requireAuth, requireRole("candidate"));
 
 router.post("/join", joinLimiter, joinAssessment);
@@ -31,5 +39,6 @@ router.post("/:id/helper", helperLimiter, askHelperHint);
 router.post("/:id/lock", lockHelper);
 router.post("/:id/answers", saveAnswer);
 router.post("/:id/submit", submitAttempt);
+router.post("/:id/proctor", proctorLimiter, logProctorEvent);
 
 module.exports = router;

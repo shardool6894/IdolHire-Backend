@@ -1,5 +1,7 @@
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
+const ProctorEvent = require("../models/proctorEvent");
+const { logEvent } = require("../services/proctor");
 const ai = require("../services/aiService");
 const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT } = require("../config/interviewTypes");
 
@@ -425,6 +427,25 @@ exports.submitAttempt = async (req, res, next) => {
     if (!saved) return res.status(409).json({ error: "Already submitted" });
 
     res.json({ submitted: true, results: await gradeAndSummarize(attempt._id) });
+  } catch (err) {
+    next(err);
+  }
+};
+
+
+// POST /api/attempts/:id/proctor  { type, at?, details? }
+// Records a flagged event. Purely informational: it never ends or alters the attempt.
+exports.logProctorEvent = async (req, res, next) => {
+  try {
+    const { type, at, details } = req.body;
+    if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.status(404).json({ error: "Attempt not found" });
+    if (typeof type !== "string" || !ProctorEvent.TYPES.includes(type)) {
+      return res.status(400).json({ error: "Unknown event type" });
+    }
+    const attempt = await Attempt.findOne({ _id: req.params.id, candidate: req.user._id }).select("_id");
+    if (!attempt) return res.status(404).json({ error: "Attempt not found" });
+    await logEvent({ userId: req.user._id, attemptId: attempt._id, type, details, at, req });
+    res.status(201).json({ ok: true });
   } catch (err) {
     next(err);
   }
