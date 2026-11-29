@@ -6,6 +6,15 @@ const QuestionSequence = require("../models/questionSequence");
 
 const q = (prompt, guidance) => ({ prompt, guidance });
 
+// Multiple-choice question: `options` in display order, `correct` is the 0-based index of the right one,
+// `topic` is the section shown to recruiters, `why` is the recruiter-only explanation.
+const mcq = (topic, prompt, options, correct, why) => {
+  if (!Number.isInteger(correct) || correct < 0 || correct >= options.length) {
+    throw new Error(`Bad correct index for: ${prompt}`);
+  }
+  return { axis: topic, prompt, options, correctIndex: correct, guidance: why };
+};
+
 const sequences = [
   // --- NON-SDE SEQUENCE ---
   {
@@ -105,6 +114,90 @@ const sequences = [
       },
     ],
   },
+  // --- APTITUDE SEQUENCE (multiple choice, auto-graded, no Helper) ---
+  {
+    name: "Aptitude: Quantitative, Logical & Verbal",
+    domain: "Aptitude",
+    typeOfInterview: "Aptitude",
+    questions: [
+      mcq(
+        "Quantitative",
+        "A train 150 m long runs at 54 km/h. How long does it take to cross a signal pole?",
+        ["8 seconds", "10 seconds", "12 seconds", "15 seconds"],
+        1,
+        "54 km/h = 54 x 5/18 = 15 m/s. Time = distance / speed = 150 / 15 = 10 seconds."
+      ),
+      mcq(
+        "Quantitative",
+        "12 workers finish a job in 15 days. At the same rate, how many days would 20 workers take?",
+        ["8 days", "10 days", "9 days", "12 days"],
+        2,
+        "Total work = 12 x 15 = 180 worker-days. With 20 workers: 180 / 20 = 9 days."
+      ),
+      mcq(
+        "Quantitative",
+        "The price of an item is increased by 20% and then the new price is decreased by 20%. What is the net change from the original price?",
+        ["No change", "4% increase", "2% decrease", "4% decrease"],
+        3,
+        "1.20 x 0.80 = 0.96 of the original price, so a 4% decrease."
+      ),
+      mcq(
+        "Quantitative",
+        "The average of five numbers is 24. If one of them, 30, is removed, what is the average of the remaining four?",
+        ["22.5", "22", "23", "23.5"],
+        0,
+        "Sum of five = 5 x 24 = 120. Remaining sum = 120 - 30 = 90. Average = 90 / 4 = 22.5."
+      ),
+      mcq(
+        "Logical reasoning",
+        "What comes next in the series 2, 6, 12, 20, 30, ... ?",
+        ["40", "44", "42", "48"],
+        2,
+        "The differences are 4, 6, 8, 10, so the next difference is 12: 30 + 12 = 42. (The terms are n x (n + 1).)"
+      ),
+      mcq(
+        "Logical reasoning",
+        "All engineers are graduates. Some graduates are athletes. Which conclusion definitely follows?",
+        [
+          "Some engineers are athletes",
+          "All athletes are graduates",
+          "Some graduates are not engineers",
+          "None of the other three must be true",
+        ],
+        3,
+        "The two statements leave room for every engineer to be a non-athlete, for athletes who are not graduates, and for every graduate to be an engineer, so none of the first three is guaranteed."
+      ),
+      mcq(
+        "Logical reasoning",
+        "In a certain code, CAT is written as 3120 (C = 3, A = 1, T = 20). How is DOG written in that code?",
+        ["4157", "4177", "5147", "4158"],
+        0,
+        "Each letter becomes its position in the alphabet: D = 4, O = 15, G = 7, so 4 15 7 = 4157."
+      ),
+      mcq(
+        "Logical reasoning",
+        "Ravi walks 5 km north, turns right and walks 3 km, then turns right again and walks 5 km. How far is he from his starting point?",
+        ["5 km", "3 km", "8 km", "13 km"],
+        1,
+        "North 5, east 3, then south 5 brings him back level with the start but 3 km to the east: 3 km."
+      ),
+      mcq(
+        "Verbal",
+        "Choose the word closest in meaning to EPHEMERAL.",
+        ["Eternal", "Fragile", "Short-lived", "Ordinary"],
+        2,
+        "Ephemeral means lasting a very short time."
+      ),
+      mcq(
+        "Verbal",
+        "Choose the correct option to complete the sentence: Neither the manager nor the engineers ___ present at the meeting.",
+        ["was", "is", "were", "has been"],
+        2,
+        "With 'neither ... nor' the verb agrees with the nearer subject, 'engineers', which is plural: 'were'."
+      ),
+    ],
+  },
+
 ];
 
 // Old web-dev sequences. They are moved to the "General" domain, which no interview type can select,

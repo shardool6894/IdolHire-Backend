@@ -214,6 +214,7 @@ exports.getAttemptDetail = async (req, res, next) => {
           prompt: q.prompt,
           guidance: q.guidance ?? null,
           axis: q.axis ?? null,
+          options: q.options ?? null,
           trapClaim: q.trapClaim ?? null,
           answer: attempt.answers[i] ?? null,
           score: evaluation?.score ?? null,

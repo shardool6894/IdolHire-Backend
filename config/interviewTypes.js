@@ -8,6 +8,7 @@
 const DOMAIN_FOR_TYPE = {
   SDE: "SDE",
   "Non-SDE": "Manufacturing",
+  Aptitude: "Aptitude",
 };
 
 const INTERVIEW_TYPES = Object.keys(DOMAIN_FOR_TYPE);
@@ -20,4 +21,9 @@ const domainFor = (typeOfInterview) => DOMAIN_FOR_TYPE[typeOfInterview];
 const sequenceMatchesType = (sequence, typeOfInterview) =>
   Boolean(sequence) && isInterviewType(typeOfInterview) && sequence.domain === domainFor(typeOfInterview);
 
-module.exports = { INTERVIEW_TYPES, isInterviewType, domainFor, sequenceMatchesType };
+// Aptitude interviews are multiple choice: graded automatically (no AI), no Helper, 1 point per question.
+// Every other type is scored 0-5 per stage by the AI service.
+const isAptitude = (typeOfInterview) => typeOfInterview === "Aptitude";
+const maxScorePerStage = (typeOfInterview) => (isAptitude(typeOfInterview) ? 1 : 5);
+
+module.exports = { INTERVIEW_TYPES, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage };

@@ -12,6 +12,31 @@ const questionSchema = new mongoose.Schema(
     // Optional claim from an "AI copilot" that the candidate is expected to scrutinise. Shown to the
     // candidate with the question, and given to the scorer.
     trapClaim: { type: String, trim: true, maxlength: 1000 },
+    // Multiple choice (aptitude interviews). A question with `options` is auto-graded: the candidate
+    // picks one, and it is correct when the picked index equals `correctIndex`. `correctIndex` is
+    // recruiter-only and must never be sent to candidates. `guidance` can hold the explanation.
+    options: {
+      type: [{ type: String, trim: true, minlength: 1, maxlength: 300 }],
+      default: undefined,
+      validate: {
+        validator: (v) => v === undefined || (v.length >= 2 && v.length <= 6),
+        message: "A multiple-choice question needs 2 to 6 options",
+      },
+    },
+    correctIndex: {
+      type: Number,
+      min: 0,
+      max: 5,
+      validate: {
+        validator: function (v) {
+          if (v === undefined || v === null) return true;
+          if (!Number.isInteger(v)) return false;
+          const options = this && this.options;
+          return !Array.isArray(options) || options.length === 0 || v < options.length;
+        },
+        message: "correctIndex must be a whole number that points at one of the options",
+      },
+    },
   },
   { _id: false }
 );
@@ -19,12 +44,12 @@ const questionSchema = new mongoose.Schema(
 const questionSequenceSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, unique: true, trim: true },
-    typeOfInterview: { type: String, enum: ["SDE", "Non-SDE"], default: "Non-SDE", required: true },
+    typeOfInterview: { type: String, enum: ["SDE", "Non-SDE", "Aptitude"], default: "Non-SDE", required: true },
     // Restricts the sequence to specific roles so SDE and Manufacturing aren't mixed up.
     domain: { 
       type: String, 
       required: true, 
-      enum: ['SDE', 'Manufacturing', 'General'],
+      enum: ['SDE', 'Manufacturing', 'Aptitude', 'General'],
       default: 'General'
     },
     // Background notes the Helper searches when answering hints. Paragraphs separated by a blank line.

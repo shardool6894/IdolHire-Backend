@@ -13,7 +13,7 @@ const MAX_HELPER_QUESTIONS_PER_STAGE = 10;
 
 // What a candidate is allowed to see: the prompt (and any AI-copilot claim), never the recruiter's guidance.
 const questionsForCandidate = (sequence) =>
-  sequence.questions.map((q) => ({ prompt: q.prompt, trapClaim: q.trapClaim || null }));
+  sequence.questions.map((q) => ({ prompt: q.prompt, options: q.options || null, trapClaim: q.trapClaim || null }));
 
 const helperMessagesFor = (attempt, stage) =>
   attempt.helperMessages.filter((m) => m.stage === stage).map((m) => ({ role: m.role, content: m.content }));
