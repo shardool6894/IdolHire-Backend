@@ -73,6 +73,7 @@ const userSchema = new mongoose.Schema(
     session: {
       id: { type: String },
       lastSeenAt: { type: Date },
+      loggedInAt: { type: Date },
     },
   },
   { timestamps: true }

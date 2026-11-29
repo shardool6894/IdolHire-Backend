@@ -20,7 +20,7 @@ const { validateQuestionOverrides, validateAiSplit, AI_SPLIT } = require("../con
 const seeded = Array.from({ length: AI_SPLIT.total }, (_, i) => ({
   prompt: `Seeded ${i + 1}`, guidance: `g${i + 1}`, axis: "A", trapClaim: "trap", aiAllowed: i >= AI_SPLIT.noAi,
 }));
-const build = (overrides) => ({ questionSequence: { questions: seeded }, questionOverrides: overrides, effectiveQuestions: schema.methods.effectiveQuestions });
+const build = (overrides) => ({ typeOfInterview: "SDE", questionSequence: { questions: seeded }, questionOverrides: overrides, effectiveQuestions: schema.methods.effectiveQuestions });
 
 test("replacing slots keeps 10 questions and the 5+5 split", () => {
   const { value } = validateQuestionOverrides([{ index: 2, prompt: " My no-AI Q " }, { index: 7, prompt: "My AI Q", guidance: "look for X" }]);

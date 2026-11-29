@@ -55,7 +55,7 @@ async function startSession(req, res, user, status = 200) {
           ...(currentSid ? [{ "session.id": currentSid }] : []),
         ],
       },
-      { $set: { session: { id: sid, lastSeenAt: new Date() } } }
+      { $set: { session: { id: sid, lastSeenAt: new Date(), loggedInAt: new Date() } } }
     );
     if (!claimed) {
       await logEvent({ userId: user._id, type: "multiple_login_attempt", details: "Login refused: account already has an active session", req });

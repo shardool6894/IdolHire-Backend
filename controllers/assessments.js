@@ -4,10 +4,12 @@ const Attempt = require("../models/attempt");
 const QuestionSequence = require("../models/questionSequence");
 const User = require("../models/user");
 const ProctorEvent = require("../models/proctorEvent");
+const { SESSION_IDLE_MS } = require("../middleware/auth");
 const { sendResume, apiUrl } = require("../services/resume");
 const {
   isInterviewType, domainFor, sequenceMatchesType, maxScorePerStage,
   usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT, validateQuestionOverrides,
+  MAX_QUESTIONS, noAiCount, buildSlots, validateSlots,
 } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
@@ -36,7 +38,8 @@ function splitBreakdown(attempt, questions, typeOfInterview) {
   if (!usesAiSplit(typeOfInterview)) return null;
   const perStage = maxScorePerStage(typeOfInterview);
   const part = (section) => {
-    const idx = questions.map((_, i) => i).filter((i) => sectionFor(i) === section);
+    const noAi = noAiCount(questions);
+    const idx = questions.map((_, i) => i).filter((i) => sectionFor(i, noAi) === section);
     const evals = attempt.evaluations.filter((e) => idx.includes(e.stage));
     return {
       total: idx.length,
@@ -97,10 +100,32 @@ exports.listQuestionSequences = async (req, res, next) => {
   }
 };
 
+// Reads optional startsAt/endsAt from a request body. `undefined` = not provided, `null` = cleared.
+function parseSchedule(body, current = {}) {
+  const out = {};
+  for (const key of ["startsAt", "endsAt"]) {
+    const v = body[key];
+    if (v === undefined) continue;
+    if (v === null || v === "") {
+      out[key] = null;
+      continue;
+    }
+    const d = typeof v === "string" ? new Date(v) : null;
+    if (!d || Number.isNaN(d.getTime())) return { error: `${key === "startsAt" ? "Start" : "End"} time is not a valid date` };
+    out[key] = d;
+  }
+  const startsAt = "startsAt" in out ? out.startsAt : current.startsAt;
+  const endsAt = "endsAt" in out ? out.endsAt : current.endsAt;
+  if (endsAt && endsAt.getTime() <= Date.now()) return { error: "End time must be in the future" };
+  if (startsAt && endsAt && endsAt.getTime() <= startsAt.getTime()) return { error: "End time must be after the start time" };
+  return { value: out };
+}
+
 // POST /api/assessments  { typeOfInterview, questionSequenceId, durationMinutes }
 exports.createAssessment = async (req, res, next) => {
   try {
     const { questionSequenceId, durationMinutes, typeOfInterview, customQuestions } = req.body;
+    const requestedCount = req.body.questionCount;
 
     if (!isInterviewType(typeOfInterview)) {
       return res.status(400).json({ error: "Pick an interview type" });
@@ -112,7 +137,9 @@ exports.createAssessment = async (req, res, next) => {
     if (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > MAX_MINUTES) {
       return res.status(400).json({ error: `Duration must be a whole number from 1 to ${MAX_MINUTES} minutes` });
     }
-    const sequence = await QuestionSequence.findById(questionSequenceId).select("domain questions.aiAllowed").lean();
+    const schedule = parseSchedule(req.body);
+    if (schedule.error) return res.status(400).json({ error: schedule.error });
+    const sequence = await QuestionSequence.findById(questionSequenceId).select("domain questions").lean();
     if (!sequence) {
       return res.status(404).json({ error: "Question sequence not found" });
     }
@@ -130,10 +157,25 @@ exports.createAssessment = async (req, res, next) => {
 
     // Optional own questions replacing seeded slots. Only for the 10-question types, and a replaced slot
     // keeps its aiAllowed value, so the interview stays 10 questions: 5 without AI, then 5 with AI.
-    const overrides = validateQuestionOverrides(customQuestions);
+    // Number of questions: whole number 1..MAX (aptitude can't exceed what the sequence has). Default = whole sequence.
+    const questionCount = requestedCount === undefined || requestedCount === null ? sequence.questions.length : requestedCount;
+    if (!Number.isInteger(questionCount) || questionCount < 1 || questionCount > MAX_QUESTIONS) {
+      return res.status(400).json({ error: `Number of questions must be a whole number from 1 to ${MAX_QUESTIONS}` });
+    }
+    if (!usesAiSplit(typeOfInterview) && questionCount > sequence.questions.length) {
+      return res.status(400).json({ error: `This sequence only has ${sequence.questions.length} questions` });
+    }
+
+    const overrides = validateQuestionOverrides(customQuestions, questionCount);
     if (overrides.error) return res.status(400).json({ error: overrides.error });
     if (overrides.value.length && !usesAiSplit(typeOfInterview)) {
       return res.status(400).json({ error: "Custom questions are only supported for SDE and Non-SDE interviews" });
+    }
+
+    // Every slot beyond what the sequence can seed must come from the recruiter.
+    if (usesAiSplit(typeOfInterview)) {
+      const problem = validateSlots(buildSlots(sequence.questions, questionCount, overrides.value));
+      if (problem) return res.status(400).json({ error: `${problem}. Write your own question for each slot the sequence can't fill.` });
     }
 
     // Token collisions are very unlikely, but the unique index is the real guard: retry if one hits.
@@ -144,7 +186,9 @@ exports.createAssessment = async (req, res, next) => {
           typeOfInterview: typeOfInterview,
           questionSequence: questionSequenceId,
           durationMinutes,
+          questionCount,
           questionOverrides: overrides.value,
+          ...schedule.value,
           token: generateToken(),
         });
         await assessment.populate("questionSequence", "name");
@@ -171,18 +215,24 @@ exports.listAssessments = async (req, res, next) => {
   }
 };
 
-// PATCH /api/assessments/:id  { status: "OPEN" | "CLOSED" }
+// PATCH /api/assessments/:id  { status?: "OPEN" | "CLOSED", startsAt?, endsAt? }  (null clears a time)
 // Closing stops new candidates from joining with the token; attempts already running continue.
 exports.updateAssessmentStatus = async (req, res, next) => {
   try {
     const { status } = req.body;
-    if (status !== "OPEN" && status !== "CLOSED") {
+    if (status !== undefined && status !== "OPEN" && status !== "CLOSED") {
       return res.status(400).json({ error: "Status must be OPEN or CLOSED" });
     }
     const assessment = await findOwned(req);
     if (!assessment) return res.status(404).json({ error: "Assessment not found" });
 
-    assessment.status = status;
+    const schedule = parseSchedule(req.body, assessment);
+    if (schedule.error) return res.status(400).json({ error: schedule.error });
+    if (status === undefined && !Object.keys(schedule.value).length) {
+      return res.status(400).json({ error: "Nothing to update" });
+    }
+    if (status) assessment.status = status;
+    Object.assign(assessment, schedule.value);
     await assessment.save();
     res.json({ assessment: assessment.toPublic() });
   } catch (err) {
@@ -294,7 +344,7 @@ exports.getAttemptDetail = async (req, res, next) => {
         const pickedIndex = isMultipleChoice && raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : null;
         return {
           aiAllowed: isAiAllowed(q, assessment.typeOfInterview),
-          section: usesAiSplit(assessment.typeOfInterview) ? sectionFor(i) : null,
+          section: usesAiSplit(assessment.typeOfInterview) ? sectionFor(i, noAiCount(questions)) : null,
           aiUsed: attempt.aiUsedStages.includes(i),
           custom: q.custom === true,
           prompt: q.prompt,
@@ -340,6 +390,110 @@ exports.getCandidateResume = async (req, res, next) => {
     const candidate = await User.findById(attempt.candidate).select("+profile.resume.data");
     if (!candidate?.profile?.resume?.data) return res.status(404).json({ error: "Resume not found" });
     sendResume(res, candidate.profile.resume);
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ---------- live dashboard / student monitoring ----------
+
+const MONITOR_STATUSES = ["attempting", "disconnected", "submitted", "time_up"];
+const MONITOR_PAGE = 50;
+
+// One row per candidate who has entered this assessment. Status is derived (never stored):
+// submitted > time_up (clock ran out, not yet finalized) > attempting (session seen recently) > disconnected.
+async function loadStudentRows(assessment) {
+  const total = assessment.effectiveQuestions().length;
+  const attempts = await Attempt.find({ assessment: assessment._id })
+    .select("candidate startedAt expiresAt submittedAt answers aiUsedStages")
+    .populate("candidate", "name email session")
+    .lean();
+  const flagCounts = Object.fromEntries(
+    (
+      await ProctorEvent.aggregate([
+        { $match: { attempt: { $in: attempts.map((a) => a._id) } } },
+        { $group: { _id: "$attempt", n: { $sum: 1 } } },
+      ])
+    ).map((r) => [String(r._id), r.n])
+  );
+  const now = Date.now();
+  return attempts.map((a) => {
+    const lastSeen = a.candidate?.session?.lastSeenAt ? new Date(a.candidate.session.lastSeenAt).getTime() : 0;
+    const online = now - lastSeen < SESSION_IDLE_MS;
+    const status = a.submittedAt ? "submitted" : now > new Date(a.expiresAt).getTime() ? "time_up" : online ? "attempting" : "disconnected";
+    return {
+      attemptId: String(a._id),
+      candidateId: String(a.candidate?._id ?? ""),
+      name: a.candidate?.name ?? "(deleted user)",
+      email: a.candidate?.email ?? "",
+      loggedInAt: a.candidate?.session?.loggedInAt ?? null,
+      lastSeenAt: lastSeen ? new Date(lastSeen) : null,
+      startedAt: a.startedAt,
+      submittedAt: a.submittedAt ?? null,
+      status,
+      online,
+      answered: a.answers.length,
+      total,
+      aiQuestionsUsed: a.aiUsedStages.length,
+      flags: flagCounts[String(a._id)] ?? 0,
+    };
+  });
+}
+
+// GET /api/assessments/:id/dashboard
+// Live counts. `registered` / `notStarted` are null until a candidate roster exists to count against.
+exports.getDashboard = async (req, res, next) => {
+  try {
+    const assessment = await findOwned(req);
+    if (!assessment) return res.status(404).json({ error: "Assessment not found" });
+    const rows = await loadStudentRows(assessment);
+    const count = (status) => rows.filter((r) => r.status === status).length;
+    res.json({
+      assessment: assessment.toPublic(),
+      counts: {
+        registered: null,
+        notStarted: null,
+        joined: rows.length,
+        online: rows.filter((r) => r.online).length,
+        attempting: count("attempting"),
+        disconnected: count("disconnected"),
+        submitted: count("submitted"),
+        timeUp: count("time_up"),
+        aiUsers: rows.filter((r) => r.aiQuestionsUsed > 0).length,
+        flaggedStudents: rows.filter((r) => r.flags > 0).length,
+        totalFlags: rows.reduce((s, r) => s + r.flags, 0),
+      },
+      generatedAt: new Date(),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// GET /api/assessments/:id/students?q=&status=&flagged=1&page=1
+// Search by name, email or candidate ID (full or the last characters shown in the UI).
+exports.listStudents = async (req, res, next) => {
+  try {
+    const assessment = await findOwned(req);
+    if (!assessment) return res.status(404).json({ error: "Assessment not found" });
+    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase().slice(0, 100) : "";
+    const status = MONITOR_STATUSES.includes(req.query.status) ? req.query.status : null;
+    const flaggedOnly = req.query.flagged === "1";
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+
+    let rows = await loadStudentRows(assessment);
+    if (q) rows = rows.filter((r) => [r.name, r.email, r.candidateId].some((v) => v.toLowerCase().includes(q)));
+    if (status) rows = rows.filter((r) => r.status === status);
+    if (flaggedOnly) rows = rows.filter((r) => r.flags > 0);
+    rows.sort((a, b) => b.flags - a.flags || new Date(b.startedAt) - new Date(a.startedAt));
+
+    const pages = Math.max(1, Math.ceil(rows.length / MONITOR_PAGE));
+    res.json({
+      students: rows.slice((page - 1) * MONITOR_PAGE, page * MONITOR_PAGE),
+      total: rows.length,
+      page,
+      pages,
+    });
   } catch (err) {
     next(err);
   }

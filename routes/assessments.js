@@ -3,7 +3,7 @@ const {
   createAssessment,
   listAssessments,
   updateAssessmentStatus,
-  getResults,
+  getResults, getDashboard, listStudents,
   getAttemptDetail,
   getCandidateResume,
 } = require("../controllers/assessments");
@@ -17,6 +17,8 @@ router.use(requireAuth, requireRole("recruiter"));
 router.get("/", listAssessments);
 router.post("/", createAssessment);
 router.patch("/:id", updateAssessmentStatus);
+router.get("/:id/dashboard", getDashboard);
+router.get("/:id/students", listStudents);
 router.get("/:id/results", getResults);
 router.get("/:id/results/:attemptId", getAttemptDetail);
 router.get("/:id/results/:attemptId/resume", getCandidateResume);

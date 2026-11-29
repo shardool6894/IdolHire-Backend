@@ -1,10 +1,10 @@
 const mongoose = require("mongoose");
-const { usesAiSplit, AI_SPLIT } = require("../config/interviewTypes");
+const { usesAiSplit, AI_SPLIT, MAX_QUESTIONS, splitFor, buildSlots } = require("../config/interviewTypes");
 
 // A recruiter-written question that replaces one seeded slot (0-9) of this assessment only.
 const overrideSchema = new mongoose.Schema(
   {
-    index: { type: Number, required: true, min: 0, max: AI_SPLIT.total - 1 },
+    index: { type: Number, required: true, min: 0, max: MAX_QUESTIONS - 1 },
     prompt: { type: String, required: true, trim: true, maxlength: 2000 },
     guidance: { type: String, trim: true, maxlength: 2000 }, // recruiter-only, like seeded guidance
     axis: { type: String, trim: true, maxlength: 60 },
@@ -21,11 +21,25 @@ const assessmentSchema = new mongoose.Schema(
     // Short code the recruiter shares with candidates, e.g. "K7QM-X2RT".
     token: { type: String, required: true, unique: true },
     status: { type: String, enum: ["OPEN", "CLOSED"], default: "OPEN" },
+    // Optional schedule. Before startsAt candidates can't enter; at endsAt every running attempt is
+    // cut off (an attempt's expiry is capped at endsAt). Both unset = open whenever status is OPEN.
+    startsAt: { type: Date },
+    endsAt: { type: Date },
     // Replacements for individual seeded questions. Empty = the sequence as seeded.
+    // How many questions are asked. Unset on assessments created before this existed (they ask the whole sequence).
+    questionCount: { type: Number, min: 1, max: MAX_QUESTIONS },
     questionOverrides: { type: [overrideSchema], default: [] },
   },
   { timestamps: true }
 );
+
+// "unscheduled" | "upcoming" | "live" | "ended", from the schedule alone (status is separate).
+assessmentSchema.methods.phase = function (now = Date.now()) {
+  if (!this.startsAt && !this.endsAt) return "unscheduled";
+  if (this.startsAt && now < this.startsAt.getTime()) return "upcoming";
+  if (this.endsAt && now >= this.endsAt.getTime()) return "ended";
+  return "live";
+};
 
 // The questions this assessment really asks: the sequence's questions with any custom ones swapped in.
 // A replaced slot keeps its aiAllowed value, so the total (10) and the 5 + 5 split never change.
@@ -33,11 +47,8 @@ const assessmentSchema = new mongoose.Schema(
 // questions must go through this, never through the raw sequence.
 assessmentSchema.methods.effectiveQuestions = function () {
   const base = (this.questionSequence?.questions ?? []).map((q) => (typeof q.toObject === "function" ? q.toObject() : { ...q }));
-  for (const o of this.questionOverrides ?? []) {
-    if (!base[o.index]) continue;
-    base[o.index] = { aiAllowed: base[o.index].aiAllowed, prompt: o.prompt, guidance: o.guidance, axis: o.axis, custom: true };
-  }
-  return base;
+  if (!usesAiSplit(this.typeOfInterview)) return base.slice(0, this.questionCount ?? base.length);
+  return buildSlots(base, this.questionCount ?? base.length, this.questionOverrides ?? []);
 };
 
 // Only these fields ever leave the server.
@@ -48,9 +59,13 @@ assessmentSchema.methods.toPublic = function () {
     durationMinutes: this.durationMinutes,
     typeOfInterview: this.typeOfInterview,
     status: this.status,
-    // 10-question format for SDE / Non-SDE: 5 without AI, then 5 with AI.
+    startsAt: this.startsAt ?? null,
+    endsAt: this.endsAt ?? null,
+    phase: this.phase(),
+    questionCount: this.questionCount ?? (usesAiSplit(this.typeOfInterview) ? AI_SPLIT.total : null),
     customQuestionCount: this.questionOverrides?.length ?? 0,
-    format: usesAiSplit(this.typeOfInterview) ? { ...AI_SPLIT } : undefined,
+    // SDE / Non-SDE: the first half without AI, then the rest with AI.
+    format: usesAiSplit(this.typeOfInterview) ? splitFor(this.questionCount ?? AI_SPLIT.total) : undefined,
     createdAt: this.createdAt,
     // Only present when questionSequence was populated.
     questionSequence: this.questionSequence?.name

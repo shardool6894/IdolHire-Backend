@@ -34,6 +34,8 @@ fake("models/attempt.js", {
   updateOne: async () => ({}),
 });
 fake("models/assessment.js", { findById: () => ({ populate: async () => assessmentFor(type) }) });
+fake("models/proctorEvent.js", { TYPES: [], create: async () => ({}) });
+fake("services/proctor.js", { logEvent: async () => {} });
 fake("services/aiService.js", {
   AiServiceError: class extends Error {},
   askHelper: async () => { helperCalls++; return "a hint"; },

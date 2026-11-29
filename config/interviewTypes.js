@@ -32,6 +32,46 @@ const maxScorePerStage = (typeOfInterview) => (isAptitude(typeOfInterview) ? 1 :
 const AI_SPLIT = Object.freeze({ noAi: 5, ai: 5, total: 10 });
 const usesAiSplit = (typeOfInterview) => typeOfInterview === "SDE" || typeOfInterview === "Non-SDE";
 
+// ---- Dynamic length ----
+// The recruiter picks the number of questions. SDE / Non-SDE are split in half: the first ceil(n/2) have the
+// Helper locked, the rest have it on. Seeded questions fill the slots from the sequence's no-AI and AI pools in
+// order; a slot the pool can't fill must be supplied by the recruiter as a custom question.
+const MAX_QUESTIONS = 50;
+const splitFor = (total) => {
+  const noAi = Math.ceil(total / 2);
+  return { noAi, ai: total - noAi, total };
+};
+const noAiCount = (questions) => questions.filter((q) => q.aiAllowed !== true).length;
+
+// The n question slots of an interview of a split type. `overrides` are { index, prompt, guidance, axis }.
+// A slot with nothing seeded and no override has no `prompt`.
+function buildSlots(seqQuestions, total, overrides = []) {
+  const { noAi } = splitFor(total);
+  const poolNo = seqQuestions.filter((q) => q.aiAllowed === false);
+  const poolAi = seqQuestions.filter((q) => q.aiAllowed === true);
+  const slots = Array.from({ length: total }, (_, i) => {
+    const aiAllowed = i >= noAi;
+    const src = aiAllowed ? poolAi[i - noAi] : poolNo[i];
+    return src ? { ...src, aiAllowed } : { aiAllowed };
+  });
+  for (const o of overrides) {
+    if (o.index >= 0 && o.index < total) {
+      slots[o.index] = { aiAllowed: slots[o.index].aiAllowed, prompt: o.prompt, guidance: o.guidance, axis: o.axis, custom: true };
+    }
+  }
+  return slots;
+}
+
+// Error string when a built question list can't be run, else null.
+function validateSlots(questions) {
+  if (!Array.isArray(questions) || questions.length < 1) return "Has no questions";
+  const missing = questions.findIndex((q) => typeof q.prompt !== "string" || !q.prompt.trim());
+  if (missing !== -1) return `Question ${missing + 1} has no text`;
+  const firstAi = questions.findIndex((q) => q.aiAllowed === true);
+  if (firstAi !== -1 && questions.slice(firstAi).some((q) => q.aiAllowed !== true)) return "No-AI questions must come before AI questions";
+  return null;
+}
+
 // Default-deny: the Helper is only available when the question says so explicitly AND the type allows it.
 const isAiAllowed = (question, typeOfInterview) => usesAiSplit(typeOfInterview) && question?.aiAllowed === true;
 
@@ -47,15 +87,15 @@ function validateAiSplit(questions) {
 // Recruiter-written questions that replace seeded slots. A slot is a position 0-9; the slot keeps its
 // aiAllowed value, so the 5 + 5 split and the total of 10 can never change.
 // Returns { error } or { value } (cleaned, sorted by slot).
-function validateQuestionOverrides(input) {
+function validateQuestionOverrides(input, total = AI_SPLIT.total) {
   if (input === undefined || input === null) return { value: [] };
   if (!Array.isArray(input)) return { error: "customQuestions must be a list" };
-  if (input.length > AI_SPLIT.total) return { error: `You can replace at most ${AI_SPLIT.total} questions` };
+  if (input.length > total) return { error: `You can supply at most ${total} questions` };
   const seen = new Set();
   const value = [];
   for (const item of input) {
     const slot = item?.index;
-    if (!Number.isInteger(slot) || slot < 0 || slot >= AI_SPLIT.total) return { error: "Each custom question needs a slot from 1 to 10" };
+    if (!Number.isInteger(slot) || slot < 0 || slot >= total) return { error: `Each custom question needs a slot from 1 to ${total}` };
     if (seen.has(slot)) return { error: `Question ${slot + 1} is replaced more than once` };
     seen.add(slot);
     const clean = (v, max) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
@@ -68,9 +108,9 @@ function validateQuestionOverrides(input) {
   return { value: value.sort((a, b) => a.index - b.index) };
 }
 
-const sectionFor = (index) => (index < AI_SPLIT.noAi ? "no-ai" : "ai");
+const sectionFor = (index, noAi = AI_SPLIT.noAi) => (index < noAi ? "no-ai" : "ai");
 
 module.exports = {
   INTERVIEW_TYPES, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
-  AI_SPLIT, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
+  AI_SPLIT, MAX_QUESTIONS, splitFor, noAiCount, buildSlots, validateSlots, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
 };

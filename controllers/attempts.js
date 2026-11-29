@@ -3,7 +3,7 @@ const Attempt = require("../models/attempt");
 const ProctorEvent = require("../models/proctorEvent");
 const { logEvent } = require("../services/proctor");
 const ai = require("../services/aiService");
-const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT } = require("../config/interviewTypes");
+const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateSlots, sectionFor, splitFor, noAiCount, AI_SPLIT } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 // Network lag / slow clocks: accept an action that lands this long after expiry.
@@ -21,7 +21,7 @@ const questionsForCandidate = (questions, typeOfInterview) =>
     options: q.options || null,
     trapClaim: q.trapClaim || null,
     aiAllowed: isAiAllowed(q, typeOfInterview),
-    section: usesAiSplit(typeOfInterview) ? sectionFor(i) : null,
+    section: usesAiSplit(typeOfInterview) ? sectionFor(i, noAiCount(questions)) : null,
   }));
 
 const helperMessagesFor = (attempt, stage) =>
@@ -33,7 +33,7 @@ function attemptPayload(attempt, assessment) {
     attempt: { id: attempt._id, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, typeOfInterview: assessment.typeOfInterview },
     durationMinutes: assessment.durationMinutes,
     questions: questionsForCandidate(assessment.effectiveQuestions(), assessment.typeOfInterview),
-    format: usesAiSplit(assessment.typeOfInterview) ? { ...AI_SPLIT } : null,
+    format: usesAiSplit(assessment.typeOfInterview) ? splitFor(assessment.effectiveQuestions().length) : null,
     answers: attempt.answers, // already-submitted stages, so a refresh resumes where they left off
     // Helper state for the current stage only. On a no-AI stage it is permanently unavailable.
     helper: (() => {
@@ -190,6 +190,15 @@ exports.joinAssessment = async (req, res, next) => {
     );
     if (!assessment) return res.status(404).json({ error: "Invalid or closed assessment token" });
 
+    // Locked until the scheduled start. The server clock decides, never the browser's.
+    if (assessment.startsAt && Date.now() < assessment.startsAt.getTime()) {
+      return res.status(403).json({
+        error: "This assessment hasn't started yet.",
+        code: "NOT_STARTED",
+        startsAt: assessment.startsAt,
+      });
+    }
+
     // Safety net for assessments created before type/domain was enforced: never show a candidate
     // questions from the wrong domain. Better to refuse than to run an invalid interview.
     if (!sequenceMatchesType(assessment.questionSequence, assessment.typeOfInterview)) {
@@ -203,7 +212,7 @@ exports.joinAssessment = async (req, res, next) => {
     }
 
     if (usesAiSplit(assessment.typeOfInterview)) {
-      const problem = validateAiSplit(assessment.effectiveQuestions());
+      const problem = validateSlots(assessment.effectiveQuestions());
       if (problem) {
         console.error(`Assessment ${assessment._id} has an invalid 5+5 AI split: ${problem}`);
         return res.status(409).json({
@@ -227,13 +236,19 @@ exports.joinAssessment = async (req, res, next) => {
     let attempt = await Attempt.findOne({ assessment: assessment._id, candidate: req.user._id });
 
     if (!attempt) {
+      if (assessment.endsAt && Date.now() >= assessment.endsAt.getTime()) {
+        return res.status(409).json({ error: "This assessment has ended.", code: "ENDED" });
+      }
       const startedAt = new Date();
+      // A scheduled end time is a hard stop: late starters get whatever time is left.
+      const fullExpiry = startedAt.getTime() + assessment.durationMinutes * 60 * 1000;
+      const expiresAt = new Date(assessment.endsAt ? Math.min(fullExpiry, assessment.endsAt.getTime()) : fullExpiry);
       try {
         attempt = await Attempt.create({
           assessment: assessment._id,
           candidate: req.user._id,
           startedAt,
-          expiresAt: new Date(startedAt.getTime() + assessment.durationMinutes * 60 * 1000),
+          expiresAt,
         });
         return res.status(201).json(attemptPayload(attempt, assessment));
       } catch (err) {
@@ -276,7 +291,7 @@ exports.askHelperHint = async (req, res, next) => {
     // whatever the client does. Checked before any validation, rate use or AI service call.
     if (!isAiAllowed(questions[current], typeOfInterview)) {
       return res.status(403).json({
-        error: `AI help is not allowed on question ${current + 1}. It is only enabled for questions ${AI_SPLIT.noAi + 1}-${AI_SPLIT.total}.`,
+        error: `AI help is not allowed on question ${current + 1}. It is only enabled for questions ${noAiCount(questions) + 1}-${questions.length}.`,
         code: "AI_NOT_ALLOWED",
       });
     }
