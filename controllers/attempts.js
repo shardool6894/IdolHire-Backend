@@ -437,14 +437,15 @@ exports.submitAttempt = async (req, res, next) => {
 // Records a flagged event. Purely informational: it never ends or alters the attempt.
 exports.logProctorEvent = async (req, res, next) => {
   try {
-    const { type, at, details } = req.body;
+    const { type, at, details, meta } = req.body;
     if (!/^[a-f0-9]{24}$/i.test(req.params.id)) return res.status(404).json({ error: "Attempt not found" });
     if (typeof type !== "string" || !ProctorEvent.TYPES.includes(type)) {
       return res.status(400).json({ error: "Unknown event type" });
     }
-    const attempt = await Attempt.findOne({ _id: req.params.id, candidate: req.user._id }).select("_id");
+    const attempt = await Attempt.findOne({ _id: req.params.id, candidate: req.user._id }).select("_id submittedAt");
     if (!attempt) return res.status(404).json({ error: "Attempt not found" });
-    await logEvent({ userId: req.user._id, attemptId: attempt._id, type, details, at, req });
+    if (attempt.submittedAt) return res.status(200).json({ ok: true }); // test is over: nothing to flag
+    await logEvent({ userId: req.user._id, attemptId: attempt._id, type, details, meta, at, req });
     res.status(201).json({ ok: true });
   } catch (err) {
     next(err);

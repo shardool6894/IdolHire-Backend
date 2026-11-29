@@ -263,6 +263,7 @@ exports.getAttemptDetail = async (req, res, next) => {
       at: e.at,
       userId: String(e.user),
       details: e.details || null,
+      meta: e.meta?.pastedLength != null ? e.meta : null,
     }));
     res.json({
       proctorEvents,

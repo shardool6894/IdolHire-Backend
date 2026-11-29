@@ -14,6 +14,16 @@ const proctorEventSchema = new mongoose.Schema(
     type: { type: String, enum: TYPES, required: true },
     at: { type: Date, default: Date.now }, // when it happened (client-reported times are clamped server-side)
     details: { type: String, maxlength: 300 },
+    // Extra context for paste events (what was pasted and what changed on screen).
+    meta: {
+      pastedText: { type: String, maxlength: 2000 },
+      pastedLength: { type: Number },
+      wasOnScreen: { type: Boolean }, // pasted text already visible/typed somewhere on the page before the paste
+      source: { type: String, enum: ["same_field", "other_field", "page_text", "none"] },
+      fieldBefore: { type: Number }, // characters in the target field before / after the paste
+      fieldAfter: { type: Number },
+      netChange: { type: Number }, // fieldAfter - fieldBefore (less than pastedLength if a selection was replaced)
+    },
     ip: { type: String, maxlength: 64 },
     userAgent: { type: String, maxlength: 300 },
   },
