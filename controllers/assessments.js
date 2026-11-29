@@ -2,11 +2,11 @@ const crypto = require("crypto");
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const QuestionSequence = require("../models/questionSequence");
-const CandidateProfile = require("../models/candidateProfile");
+const User = require("../models/user");
 const { sendResume, apiUrl } = require("../services/resume");
 const {
   isInterviewType, domainFor, sequenceMatchesType, maxScorePerStage,
-  usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT,
+  usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT, validateQuestionOverrides,
 } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
@@ -77,11 +77,20 @@ exports.listQuestionSequences = async (req, res, next) => {
     }
 
     let sequences = await QuestionSequence.find({ domain: domainFor(typeOfInterview) })
-      .select("name questions.aiAllowed")
+      .select("name questions.aiAllowed questions.prompt questions.axis")
       .sort("name");
     // SDE / Non-SDE need exactly 5 no-AI + 5 AI questions; don't offer sequences that can't run.
     if (usesAiSplit(typeOfInterview)) sequences = sequences.filter((s) => !validateAiSplit(s.questions));
-    res.json({ sequences: sequences.map((s) => ({ id: s._id, name: s.name })) });
+    res.json({
+      sequences: sequences.map((s) => ({
+        id: s._id,
+        name: s.name,
+        // Previews for the "replace with my own question" picker (SDE / Non-SDE only).
+        questions: usesAiSplit(typeOfInterview)
+          ? s.questions.map((q) => ({ prompt: q.prompt, axis: q.axis ?? null, aiAllowed: q.aiAllowed === true }))
+          : undefined,
+      })),
+    });
   } catch (err) {
     next(err);
   }
@@ -90,7 +99,7 @@ exports.listQuestionSequences = async (req, res, next) => {
 // POST /api/assessments  { typeOfInterview, questionSequenceId, durationMinutes }
 exports.createAssessment = async (req, res, next) => {
   try {
-    const { questionSequenceId, durationMinutes, typeOfInterview } = req.body;
+    const { questionSequenceId, durationMinutes, typeOfInterview, customQuestions } = req.body;
 
     if (!isInterviewType(typeOfInterview)) {
       return res.status(400).json({ error: "Pick an interview type" });
@@ -118,6 +127,14 @@ exports.createAssessment = async (req, res, next) => {
       if (problem) return res.status(400).json({ error: `That question sequence can't be used for a ${typeOfInterview} interview: ${problem}` });
     }
 
+    // Optional own questions replacing seeded slots. Only for the 10-question types, and a replaced slot
+    // keeps its aiAllowed value, so the interview stays 10 questions: 5 without AI, then 5 with AI.
+    const overrides = validateQuestionOverrides(customQuestions);
+    if (overrides.error) return res.status(400).json({ error: overrides.error });
+    if (overrides.value.length && !usesAiSplit(typeOfInterview)) {
+      return res.status(400).json({ error: "Custom questions are only supported for SDE and Non-SDE interviews" });
+    }
+
     // Token collisions are very unlikely, but the unique index is the real guard: retry if one hits.
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
@@ -126,6 +143,7 @@ exports.createAssessment = async (req, res, next) => {
           typeOfInterview: typeOfInterview,
           questionSequence: questionSequenceId,
           durationMinutes,
+          questionOverrides: overrides.value,
           token: generateToken(),
         });
         await assessment.populate("questionSequence", "name");
@@ -178,18 +196,13 @@ exports.getResults = async (req, res, next) => {
     if (!assessment) return res.status(404).json({ error: "Assessment not found" });
 
     const attempts = await Attempt.find({ assessment: assessment._id })
-      .populate("candidate", "email name")
+      // Profile summary for the list lives on the user. resume.data is not selected, only the filename.
+      .populate("candidate", "email name profile.headline profile.location profile.resume.filename")
       .sort({ createdAt: -1 });
 
-    // Profile summaries for the list. resume.data is not selected, only whether a resume exists.
-    const candidateIds = attempts.map((a) => a.candidate?._id).filter(Boolean);
-    const profiles = await CandidateProfile.find({ user: { $in: candidateIds } }).select(
-      "user headline location resume.filename"
-    );
-    const profileByUser = new Map(profiles.map((p) => [String(p.user), p]));
-
     const now = new Date();
-    const total = assessment.questionSequence?.questions.length ?? 0;
+    const effective = assessment.effectiveQuestions();
+    const total = effective.length;
     const perStage = maxScorePerStage(assessment.typeOfInterview);
     res.json({
       assessment: assessment.toPublic(),
@@ -197,15 +210,15 @@ exports.getResults = async (req, res, next) => {
         id: a._id,
         email: a.candidate?.email ?? "(deleted user)",
         name: a.candidate?.name,
-        headline: profileByUser.get(String(a.candidate?._id))?.headline || null,
-        location: profileByUser.get(String(a.candidate?._id))?.location || null,
-        hasResume: !!profileByUser.get(String(a.candidate?._id))?.resume?.filename,
+        headline: a.candidate?.profile?.headline || null,
+        location: a.candidate?.profile?.location || null,
+        hasResume: !!a.candidate?.profile?.resume?.filename,
         status: attemptStatus(a, now),
         answered: a.answers.length,
         total,
         score: totalScore(a),
         maxScore: total * perStage,
-        breakdown: splitBreakdown(a, assessment.questionSequence?.questions ?? [], assessment.typeOfInterview),
+        breakdown: splitBreakdown(a, effective, assessment.typeOfInterview),
         startedAt: a.startedAt,
         submittedAt: a.submittedAt,
       })),
@@ -225,18 +238,18 @@ exports.getAttemptDetail = async (req, res, next) => {
     }
     const attempt = await Attempt.findOne({ _id: req.params.attemptId, assessment: assessment._id }).populate(
       "candidate",
-      "email name"
+      "email name profile"
     );
     if (!attempt) return res.status(404).json({ error: "Attempt not found" });
 
     // The candidate's profile is visible here because they joined this recruiter's assessment.
-    const profile = attempt.candidate ? await CandidateProfile.findOne({ user: attempt.candidate._id }) : null;
+    const candidate = attempt.candidate;
     const resumeUrl = apiUrl(req, `/api/assessments/${assessment._id}/results/${attempt._id}/resume`);
 
-    const questions = assessment.questionSequence?.questions ?? [];
+    const questions = assessment.effectiveQuestions();
     const perStage = maxScorePerStage(assessment.typeOfInterview);
     res.json({
-      profile: profile ? profile.toPublic({ resumeUrl }) : null,
+      profile: candidate?.profile ? candidate.profileToPublic({ resumeUrl }) : null,
       attempt: {
         id: attempt._id,
         email: attempt.candidate?.email ?? "(deleted user)",
@@ -265,6 +278,7 @@ exports.getAttemptDetail = async (req, res, next) => {
           aiAllowed: isAiAllowed(q, assessment.typeOfInterview),
           section: usesAiSplit(assessment.typeOfInterview) ? sectionFor(i) : null,
           aiUsed: attempt.aiUsedStages.includes(i),
+          custom: q.custom === true,
           prompt: q.prompt,
           guidance: q.guidance ?? null,
           axis: q.axis ?? null,
@@ -305,9 +319,9 @@ exports.getCandidateResume = async (req, res, next) => {
     );
     if (!attempt) return res.status(404).json({ error: "Resume not found" });
 
-    const profile = await CandidateProfile.findOne({ user: attempt.candidate }).select("+resume.data");
-    if (!profile?.resume?.data) return res.status(404).json({ error: "Resume not found" });
-    sendResume(res, profile.resume);
+    const candidate = await User.findById(attempt.candidate).select("+profile.resume.data");
+    if (!candidate?.profile?.resume?.data) return res.status(404).json({ error: "Resume not found" });
+    sendResume(res, candidate.profile.resume);
   } catch (err) {
     next(err);
   }

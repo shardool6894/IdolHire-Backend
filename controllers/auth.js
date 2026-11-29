@@ -10,6 +10,7 @@ const ROLES = ["recruiter", "candidate"];
 const EMAIL_RE = /^[^\s@]+@([a-z0-9-]+\.)+[a-z]{2,}$/i;
 const SALT_ROUNDS = 12;
 const SESSION_DAYS = 7;
+const MAX_NAME = 100;
 
 // Compared against when the email doesn't exist, so login takes about the same
 // time whether or not the account is real (avoids leaking which emails exist).
@@ -38,16 +39,24 @@ function startSession(res, user, status = 200) {
   return res.status(status).json({ user: user.toPublic() });
 }
 
+// Google usually sends a name; if not, fall back to the part of the email before the @ so the account has one.
+const googleName = (payload) =>
+  (isString(payload.name) && payload.name.trim() ? payload.name.trim() : payload.email.split("@")[0]).slice(0, MAX_NAME);
+
 function wrongRole(res, actual) {
   return res.status(403).json({ error: `This account is registered as a ${actual}.` });
 }
 
 // ---------- controllers ----------
 
-// POST /api/auth/register  { email, password, role }
+// POST /api/auth/register  { name, email, password, role }
 exports.register = async (req, res, next) => {
   try {
-    const { email, password, role } = req.body;
+    const { name, email, password, role } = req.body;
+
+    const cleanName = isString(name) ? name.trim().replace(/\s+/g, " ") : "";
+    if (!cleanName) return res.status(400).json({ error: "Enter your name" });
+    if (cleanName.length > MAX_NAME) return res.status(400).json({ error: `Name must be at most ${MAX_NAME} characters` });
 
     if (!isString(email) || !EMAIL_RE.test(email.trim())) {
       return res.status(400).json({ error: "Enter a valid email address" });
@@ -66,6 +75,7 @@ exports.register = async (req, res, next) => {
     }
 
     const user = await User.create({
+      name: cleanName,
       email: normalized,
       passwordHash: await bcrypt.hash(password, SALT_ROUNDS),
       role,
@@ -143,7 +153,7 @@ exports.googleAuth = async (req, res, next) => {
       user = await User.create({
         email,
         googleId: payload.sub,
-        name: payload.name,
+        name: googleName(payload),
         avatar: payload.picture,
         role,
         authProvider: "google",
@@ -160,7 +170,7 @@ exports.googleAuth = async (req, res, next) => {
       user.googleId = payload.sub;
       user.authProvider = "google";
       user.passwordHash = undefined;
-      user.name = user.name || payload.name;
+      user.name = user.name || googleName(payload);
       user.avatar = user.avatar || payload.picture;
       await user.save();
     }

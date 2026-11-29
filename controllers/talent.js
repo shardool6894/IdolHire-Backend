@@ -7,7 +7,6 @@
 //         followed before search existed)
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
-const CandidateProfile = require("../models/candidateProfile");
 const Message = require("../models/message");
 const User = require("../models/user");
 const { rankByName } = require("../services/nameMatch");
@@ -34,7 +33,7 @@ async function findCandidate(req) {
   const id = req.params.candidateId;
   if (!OBJECT_ID_RE.test(id)) return null;
 
-  const user = await User.findOne({ _id: id, role: "candidate" }).select("name email");
+  const user = await User.findOne({ _id: id, role: "candidate" }).select("name email profile");
   if (!user) return null;
 
   if (scopeIsMine()) {
@@ -54,19 +53,16 @@ exports.searchCandidates = async (req, res, next) => {
     if (scopeIsMine()) filter._id = { $in: await candidatesOfRecruiter(req.user._id) };
 
     // Typo-tolerant matching can't use an index, so names are scanned in memory.
-    const pool = await User.find(filter).select("name").limit(MAX_POOL).lean();
+    const pool = await User.find(filter).select("name profile.headline profile.location").limit(MAX_POOL).lean();
     const matches = rankByName(q, pool, MAX_RESULTS);
 
-    const profiles = await CandidateProfile.find({ user: { $in: matches.map((u) => u._id) } })
-      .select("user headline location")
-      .lean();
-    const profileByUser = new Map(profiles.map((p) => [String(p.user), p]));
-
     res.json({
-      candidates: matches.map((u) => {
-        const p = profileByUser.get(String(u._id));
-        return { id: u._id, name: u.name, headline: p?.headline || "", location: p?.location || "" };
-      }),
+      candidates: matches.map((u) => ({
+        id: u._id,
+        name: u.name,
+        headline: u.profile?.headline || "",
+        location: u.profile?.location || "",
+      })),
     });
   } catch (err) {
     next(err);
@@ -93,14 +89,9 @@ exports.getCandidate = async (req, res, next) => {
     const user = await findCandidate(req);
     if (!user) return res.status(404).json({ error: "Candidate not found" });
 
-    const profile = await CandidateProfile.findOne({ user: user._id });
-    const pub = profile
-      ? profile.toPublic({ resumeUrl: apiUrl(req, `/api/talent/${user._id}/resume`) })
-      : CandidateProfile.emptyPublic(user);
-    // A profile created by uploading a resume first has no name yet: fall back to the account name.
-    if (!pub.fullName) pub.fullName = user.name || "";
+    const pub = user.profileToPublic({ resumeUrl: apiUrl(req, `/api/talent/${user._id}/resume`) });
 
-    res.json({ candidate: { id: user._id, name: displayName(user) }, profile: pub, hasProfile: !!profile });
+    res.json({ candidate: { id: user._id, name: displayName(user) }, profile: pub, hasProfile: !!user.profile });
   } catch (err) {
     next(err);
   }
@@ -112,9 +103,9 @@ exports.downloadResume = async (req, res, next) => {
     const user = await findCandidate(req);
     if (!user) return res.status(404).json({ error: "Resume not found" });
 
-    const profile = await CandidateProfile.findOne({ user: user._id }).select("+resume.data");
-    if (!profile?.resume?.data) return res.status(404).json({ error: "Resume not found" });
-    sendResume(res, profile.resume);
+    const withResume = await User.findById(user._id).select("+profile.resume.data");
+    if (!withResume?.profile?.resume?.data) return res.status(404).json({ error: "Resume not found" });
+    sendResume(res, withResume.profile.resume);
   } catch (err) {
     next(err);
   }

@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
+    "merge-profiles": "node scripts/mergeProfilesIntoUsers.js",
     "seed": "node scripts/seed.js",
     "audit": "node scripts/auditAssessments.js",
     "test": "node --test"

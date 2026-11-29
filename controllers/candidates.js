@@ -1,4 +1,4 @@
-const CandidateProfile = require("../models/candidateProfile");
+const User = require("../models/user");
 const { validateResumeUpload, sendResume, apiUrl } = require("../services/resume");
 
 const LIMITS = { name: 100, headline: 120, location: 100, about: 600, skill: 40, skills: 20, roles: 20, schools: 10 };
@@ -103,13 +103,8 @@ const ownResumeUrl = (req) => apiUrl(req, "/api/candidates/me/resume");
 // GET /api/candidates/me/profile
 exports.getProfile = async (req, res, next) => {
   try {
-    const profile = await CandidateProfile.findOne({ user: req.user._id });
-    if (!profile) return res.json({ profile: CandidateProfile.emptyPublic(req.user) });
-
-    const pub = profile.toPublic({ resumeUrl: ownResumeUrl(req) });
-    // A profile created by uploading a resume first has no name yet: fall back to the account name.
-    if (!pub.fullName) pub.fullName = req.user.name || "";
-    res.json({ profile: pub });
+    // The profile is part of the user document, which requireAuth already loaded.
+    res.json({ profile: req.user.profileToPublic({ resumeUrl: ownResumeUrl(req) }) });
   } catch (err) {
     next(err);
   }
@@ -127,27 +122,14 @@ exports.updateProfile = async (req, res, next) => {
       throw err;
     }
 
-    // Two first saves at once: the unique index rejects the second upsert, so retry once as an update.
-    let profile;
-    for (let attempt = 0; attempt < 2 && !profile; attempt++) {
-      try {
-        profile = await CandidateProfile.findOneAndUpdate(
-          { user: req.user._id },
-          { $set: fields },
-          { upsert: true, returnDocument: "after", runValidators: true, setDefaultsOnInsert: true }
-        );
-      } catch (err) {
-        if (err.code !== 11000 || attempt === 1) throw err;
-      }
-    }
+    // The name is the account's name (one place, shown to recruiters everywhere); the rest is the profile.
+    // Dotted paths so the resume, which is managed separately, is never touched.
+    const { fullName, ...rest } = fields;
+    const $set = { name: fullName, "profile.updatedAt": new Date() };
+    for (const [key, value] of Object.entries(rest)) $set[`profile.${key}`] = value;
 
-    // Recruiters see the account name in results, so keep it in step with the profile.
-    if (req.user.name !== fields.fullName) {
-      req.user.name = fields.fullName;
-      await req.user.save();
-    }
-
-    res.json({ profile: profile.toPublic({ resumeUrl: ownResumeUrl(req) }) });
+    const user = await User.findByIdAndUpdate(req.user._id, { $set }, { returnDocument: "after", runValidators: true });
+    res.json({ profile: user.profileToPublic({ resumeUrl: ownResumeUrl(req) }) });
   } catch (err) {
     next(err);
   }
@@ -162,18 +144,7 @@ exports.uploadResume = async (req, res, next) => {
     const uploadedAt = new Date();
     const resume = { ...checked, uploadedAt };
 
-    let profile;
-    for (let attempt = 0; attempt < 2 && !profile; attempt++) {
-      try {
-        profile = await CandidateProfile.findOneAndUpdate(
-          { user: req.user._id },
-          { $set: { resume } },
-          { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
-        );
-      } catch (err) {
-        if (err.code !== 11000 || attempt === 1) throw err;
-      }
-    }
+    await User.updateOne({ _id: req.user._id }, { $set: { "profile.resume": resume, "profile.updatedAt": uploadedAt } });
 
     res.status(201).json({
       resume: { name: resume.filename, url: ownResumeUrl(req), size: resume.size, uploadedAt },
@@ -186,9 +157,9 @@ exports.uploadResume = async (req, res, next) => {
 // GET /api/candidates/me/resume
 exports.downloadResume = async (req, res, next) => {
   try {
-    const profile = await CandidateProfile.findOne({ user: req.user._id }).select("+resume.data");
-    if (!profile?.resume?.data) return res.status(404).json({ error: "No resume uploaded" });
-    sendResume(res, profile.resume);
+    const user = await User.findById(req.user._id).select("+profile.resume.data");
+    if (!user?.profile?.resume?.data) return res.status(404).json({ error: "No resume uploaded" });
+    sendResume(res, user.profile.resume);
   } catch (err) {
     next(err);
   }
@@ -197,7 +168,7 @@ exports.downloadResume = async (req, res, next) => {
 // DELETE /api/candidates/me/resume
 exports.deleteResume = async (req, res, next) => {
   try {
-    await CandidateProfile.updateOne({ user: req.user._id }, { $unset: { resume: 1 } });
+    await User.updateOne({ _id: req.user._id }, { $unset: { "profile.resume": 1 }, $set: { "profile.updatedAt": new Date() } });
     res.json({ message: "Resume removed" });
   } catch (err) {
     next(err);

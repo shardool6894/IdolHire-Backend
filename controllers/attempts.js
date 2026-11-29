@@ -13,8 +13,8 @@ const MAX_HELPER_QUESTIONS_PER_STAGE = 10;
 
 // What a candidate is allowed to see: the prompt (and any AI-copilot claim), never the recruiter's guidance.
 // `aiAllowed` / `section` tell the UI whether the Helper is on for each question; the server enforces it regardless.
-const questionsForCandidate = (sequence, typeOfInterview) =>
-  sequence.questions.map((q, i) => ({
+const questionsForCandidate = (questions, typeOfInterview) =>
+  questions.map((q, i) => ({
     prompt: q.prompt,
     options: q.options || null,
     trapClaim: q.trapClaim || null,
@@ -30,12 +30,12 @@ function attemptPayload(attempt, assessment) {
   return {
     attempt: { id: attempt._id, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, typeOfInterview: assessment.typeOfInterview },
     durationMinutes: assessment.durationMinutes,
-    questions: questionsForCandidate(assessment.questionSequence, assessment.typeOfInterview),
+    questions: questionsForCandidate(assessment.effectiveQuestions(), assessment.typeOfInterview),
     format: usesAiSplit(assessment.typeOfInterview) ? { ...AI_SPLIT } : null,
     answers: attempt.answers, // already-submitted stages, so a refresh resumes where they left off
     // Helper state for the current stage only. On a no-AI stage it is permanently unavailable.
     helper: (() => {
-      const aiAllowed = isAiAllowed(assessment.questionSequence.questions[current], assessment.typeOfInterview);
+      const aiAllowed = isAiAllowed(assessment.effectiveQuestions()[current], assessment.typeOfInterview);
       return {
         available: aiAllowed,
         locked: !aiAllowed || attempt.lockedStages.includes(current),
@@ -72,7 +72,7 @@ async function loadActiveAttempt(req, res) {
     res.status(404).json({ error: "This assessment is no longer available" });
     return null;
   }
-  const questions = assessment.questionSequence.questions;
+  const questions = assessment.effectiveQuestions();
   const current = attempt.answers.length;
   if (current >= questions.length) {
     res.status(409).json({ error: "All stages are already answered" });
@@ -122,7 +122,7 @@ async function gradeStage(attempt, questions, stage, typeOfInterview) {
 async function gradeAndSummarize(attemptId) {
   let attempt = await Attempt.findById(attemptId);
   const assessment = await Assessment.findById(attempt.assessment).populate("questionSequence");
-  const questions = assessment.questionSequence.questions;
+  const questions = assessment.effectiveQuestions();
   const aptitude = isAptitude(assessment.typeOfInterview);
 
   for (let stage = 0; stage < attempt.answers.length; stage++) {
@@ -201,7 +201,7 @@ exports.joinAssessment = async (req, res, next) => {
     }
 
     if (usesAiSplit(assessment.typeOfInterview)) {
-      const problem = validateAiSplit(assessment.questionSequence.questions);
+      const problem = validateAiSplit(assessment.effectiveQuestions());
       if (problem) {
         console.error(`Assessment ${assessment._id} has an invalid 5+5 AI split: ${problem}`);
         return res.status(409).json({

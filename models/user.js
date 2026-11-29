@@ -1,15 +1,73 @@
 const mongoose = require("mongoose");
 
+const experienceSchema = new mongoose.Schema(
+  {
+    title: { type: String, trim: true, maxlength: 100, default: "" },
+    company: { type: String, trim: true, maxlength: 100, default: "" },
+    period: { type: String, trim: true, maxlength: 60, default: "" },
+    description: { type: String, trim: true, maxlength: 500, default: "" },
+  },
+  { _id: false }
+);
+
+const educationSchema = new mongoose.Schema(
+  {
+    degree: { type: String, trim: true, maxlength: 100, default: "" },
+    school: { type: String, trim: true, maxlength: 100, default: "" },
+    year: { type: String, trim: true, maxlength: 4, default: "" },
+  },
+  { _id: false }
+);
+
+// The file itself lives in MongoDB (max 5 MB, well under the 16 MB document limit) so it works
+// on hosts with ephemeral disks. `data` is not returned unless asked for with .select("+resume.data").
+const resumeSchema = new mongoose.Schema(
+  {
+    filename: { type: String, required: true },
+    mimeType: { type: String, required: true },
+    size: { type: Number, required: true },
+    uploadedAt: { type: Date, required: true },
+    data: { type: Buffer, required: true, select: false },
+  },
+  { _id: false }
+);
+
+// A candidate's profile lives inside their user document (one `users` collection, no separate profiles
+// collection). Only candidates ever get one. The name is NOT stored here: `user.name` is the single
+// source. Recruiters only ever see the profile of a candidate who joined one of their assessments.
+const profileSchema = new mongoose.Schema(
+  {
+    headline: { type: String, trim: true, maxlength: 120, default: "" },
+    location: { type: String, trim: true, maxlength: 100, default: "" },
+    about: { type: String, trim: true, maxlength: 600, default: "" },
+    skills: { type: [String], default: [] },
+    experience: { type: [experienceSchema], default: [] },
+    education: { type: [educationSchema], default: [] },
+    links: {
+      linkedin: { type: String, trim: true, maxlength: 300, default: "" },
+      github: { type: String, trim: true, maxlength: 300, default: "" },
+      portfolio: { type: String, trim: true, maxlength: 300, default: "" },
+    },
+    resume: { type: resumeSchema },
+    updatedAt: { type: Date }, // set by the controllers whenever the profile or resume changes
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     // Not returned by default; use .select("+passwordHash") when you need it.
     passwordHash: { type: String, select: false },
     googleId: { type: String, unique: true, sparse: true },
-    name: { type: String, trim: true },
+    // Required for every account (asked at registration). Run scripts/mergeProfilesIntoUsers.js once
+    // to backfill accounts created before this was required.
+    name: { type: String, required: true, trim: true, maxlength: 100 },
     avatar: { type: String },
     role: { type: String, enum: ["recruiter", "candidate"], required: true },
     authProvider: { type: String, enum: ["local", "google"], required: true },
+    // Candidates only. Absent until they save their profile or upload a resume.
+    profile: { type: profileSchema, default: undefined },
   },
   { timestamps: true }
 );
@@ -25,4 +83,34 @@ userSchema.methods.toPublic = function () {
   };
 };
 
-module.exports = mongoose.models.User || mongoose.model('User', userSchema);
+// The profile as the API shows it. Works with or without a saved profile (blank fields then), so callers
+// don't need a separate "empty profile" case. `resumeUrl` differs for the candidate and the recruiter.
+// `resume.data` is never read here (it is only loaded with .select("+profile.resume.data")).
+userSchema.methods.profileToPublic = function ({ resumeUrl } = {}) {
+  const p = this.profile;
+  return {
+    fullName: this.name || "",
+    headline: p?.headline ?? "",
+    location: p?.location ?? "",
+    about: p?.about ?? "",
+    skills: [...(p?.skills ?? [])],
+    experience: (p?.experience ?? []).map((e) => ({
+      title: e.title,
+      company: e.company,
+      period: e.period,
+      description: e.description,
+    })),
+    education: (p?.education ?? []).map((e) => ({ degree: e.degree, school: e.school, year: e.year })),
+    links: {
+      linkedin: p?.links?.linkedin ?? "",
+      github: p?.links?.github ?? "",
+      portfolio: p?.links?.portfolio ?? "",
+    },
+    resume: p?.resume?.filename
+      ? { name: p.resume.filename, url: resumeUrl, size: p.resume.size, uploadedAt: p.resume.uploadedAt }
+      : null,
+    updatedAt: p?.updatedAt ?? null,
+  };
+};
+
+module.exports = mongoose.models.User || mongoose.model("User", userSchema);

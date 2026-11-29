@@ -44,9 +44,33 @@ function validateAiSplit(questions) {
   return ok ? null : `Questions 1-${AI_SPLIT.noAi} must be aiAllowed:false and ${AI_SPLIT.noAi + 1}-${AI_SPLIT.total} aiAllowed:true`;
 }
 
+// Recruiter-written questions that replace seeded slots. A slot is a position 0-9; the slot keeps its
+// aiAllowed value, so the 5 + 5 split and the total of 10 can never change.
+// Returns { error } or { value } (cleaned, sorted by slot).
+function validateQuestionOverrides(input) {
+  if (input === undefined || input === null) return { value: [] };
+  if (!Array.isArray(input)) return { error: "customQuestions must be a list" };
+  if (input.length > AI_SPLIT.total) return { error: `You can replace at most ${AI_SPLIT.total} questions` };
+  const seen = new Set();
+  const value = [];
+  for (const item of input) {
+    const slot = item?.index;
+    if (!Number.isInteger(slot) || slot < 0 || slot >= AI_SPLIT.total) return { error: "Each custom question needs a slot from 1 to 10" };
+    if (seen.has(slot)) return { error: `Question ${slot + 1} is replaced more than once` };
+    seen.add(slot);
+    const clean = (v, max) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined);
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+    if (!prompt) return { error: `Write the text for custom question ${slot + 1}` };
+    if (prompt.length > 2000) return { error: `Custom question ${slot + 1} is too long (max 2000 characters)` };
+    if (typeof item.guidance === "string" && item.guidance.trim().length > 2000) return { error: `Guidance for question ${slot + 1} is too long (max 2000 characters)` };
+    value.push({ index: slot, prompt, guidance: clean(item.guidance, 2000), axis: clean(item.axis, 60) });
+  }
+  return { value: value.sort((a, b) => a.index - b.index) };
+}
+
 const sectionFor = (index) => (index < AI_SPLIT.noAi ? "no-ai" : "ai");
 
 module.exports = {
   INTERVIEW_TYPES, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
-  AI_SPLIT, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor,
+  AI_SPLIT, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
 };
