@@ -12,6 +12,9 @@ const questionSchema = new mongoose.Schema(
     // Optional claim from an "AI copilot" that the candidate is expected to scrutinise. Shown to the
     // candidate with the question, and given to the scorer.
     trapClaim: { type: String, trim: true, maxlength: 1000 },
+    // Whether the AI Helper may be used on this question. Default-deny. SDE / Non-SDE sequences must
+    // be 10 questions: Q1-Q5 false, Q6-Q10 true (see config/interviewTypes.validateAiSplit).
+    aiAllowed: { type: Boolean, default: false },
     // Multiple choice (aptitude interviews). A question with `options` is auto-graded: the candidate
     // picks one, and it is correct when the picked index equals `correctIndex`. `correctIndex` is
     // recruiter-only and must never be sent to candidates. `guidance` can hold the explanation.

@@ -9,14 +9,14 @@ const mongoose = require("mongoose");
 const Assessment = require("../models/assessment");
 require("../models/questionSequence"); // registers the model for populate()
 const Attempt = require("../models/attempt");
-const { sequenceMatchesType, domainFor } = require("../config/interviewTypes");
+const { sequenceMatchesType, domainFor, usesAiSplit, validateAiSplit } = require("../config/interviewTypes");
 
 async function main() {
   if (!process.env.MONGODB_URI) throw new Error("MONGODB_URI is not set");
   const shouldClose = process.argv.includes("--close");
   await mongoose.connect(process.env.MONGODB_URI);
 
-  const assessments = await Assessment.find().populate("questionSequence", "name domain");
+  const assessments = await Assessment.find().populate("questionSequence", "name domain questions");
   const bad = assessments.filter((a) => !sequenceMatchesType(a.questionSequence, a.typeOfInterview));
 
   if (bad.length === 0) {
@@ -41,6 +41,15 @@ async function main() {
     } else {
       console.log("\nRe-run with --close to stop new candidates joining the open ones.");
     }
+  }
+
+  // SDE / Non-SDE assessments whose sequence isn't the 5 no-AI + 5 AI shape: candidates get a 409 on join.
+  const badSplit = assessments.filter(
+    (a) => a.questionSequence && usesAiSplit(a.typeOfInterview) && sequenceMatchesType(a.questionSequence, a.typeOfInterview) && validateAiSplit(a.questionSequence.questions)
+  );
+  if (badSplit.length) {
+    console.log(`\n${badSplit.length} assessment(s) don't use a 5 no-AI + 5 AI question sequence (re-run npm run seed, then create a new assessment):`);
+    badSplit.forEach((a) => console.log(`  - token ${a.token} [${a.status}] "${a.questionSequence.name}": ${validateAiSplit(a.questionSequence.questions)}`));
   }
 
   // Sequences that no interview type can use, so recruiters never see them.

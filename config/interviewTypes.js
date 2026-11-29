@@ -26,4 +26,27 @@ const sequenceMatchesType = (sequence, typeOfInterview) =>
 const isAptitude = (typeOfInterview) => typeOfInterview === "Aptitude";
 const maxScorePerStage = (typeOfInterview) => (isAptitude(typeOfInterview) ? 1 : 5);
 
-module.exports = { INTERVIEW_TYPES, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage };
+// ---- 10-question AI split (SDE and Non-SDE) ----
+// Part 1 (Q1-Q5) has the AI Helper locked; Part 2 (Q6-Q10) has it enabled. Each question carries an
+// explicit `aiAllowed` boolean in its sequence, and the sequence must be exactly this shape.
+const AI_SPLIT = Object.freeze({ noAi: 5, ai: 5, total: 10 });
+const usesAiSplit = (typeOfInterview) => typeOfInterview === "SDE" || typeOfInterview === "Non-SDE";
+
+// Default-deny: the Helper is only available when the question says so explicitly AND the type allows it.
+const isAiAllowed = (question, typeOfInterview) => usesAiSplit(typeOfInterview) && question?.aiAllowed === true;
+
+// Returns an error string when the questions aren't Q1-Q5 aiAllowed:false then Q6-Q10 aiAllowed:true, else null.
+function validateAiSplit(questions) {
+  if (!Array.isArray(questions) || questions.length !== AI_SPLIT.total) {
+    return `Must have exactly ${AI_SPLIT.total} questions (${AI_SPLIT.noAi} without AI, then ${AI_SPLIT.ai} with AI)`;
+  }
+  const ok = questions.every((q, i) => (i < AI_SPLIT.noAi ? q.aiAllowed === false : q.aiAllowed === true));
+  return ok ? null : `Questions 1-${AI_SPLIT.noAi} must be aiAllowed:false and ${AI_SPLIT.noAi + 1}-${AI_SPLIT.total} aiAllowed:true`;
+}
+
+const sectionFor = (index) => (index < AI_SPLIT.noAi ? "no-ai" : "ai");
+
+module.exports = {
+  INTERVIEW_TYPES, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
+  AI_SPLIT, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor,
+};

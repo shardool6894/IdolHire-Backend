@@ -35,6 +35,8 @@ const attemptSchema = new mongoose.Schema(
     // Stages where the Helper is locked (the candidate clicked "I'm ready to answer" or answered).
     lockedStages: { type: [Number], default: [] },
     helperMessages: { type: [helperMessageSchema], default: [] },
+    // Stages where the candidate actually asked the Helper something (only ever AI-enabled stages).
+    aiUsedStages: { type: [Number], default: [] },
     // Filled in as answers are graded, and once more when the test is submitted.
     evaluations: { type: [evaluationSchema], default: [] },
     overallFeedback: { type: String }, // closing summary, safe to show the candidate

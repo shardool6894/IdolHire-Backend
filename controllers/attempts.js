@@ -1,7 +1,7 @@
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const ai = require("../services/aiService");
-const { sequenceMatchesType, isAptitude } = require("../config/interviewTypes");
+const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 // Network lag / slow clocks: accept an action that lands this long after expiry.
@@ -12,8 +12,15 @@ const MAX_HELPER_MESSAGE_CHARS = 500;
 const MAX_HELPER_QUESTIONS_PER_STAGE = 10;
 
 // What a candidate is allowed to see: the prompt (and any AI-copilot claim), never the recruiter's guidance.
-const questionsForCandidate = (sequence) =>
-  sequence.questions.map((q) => ({ prompt: q.prompt, options: q.options || null, trapClaim: q.trapClaim || null }));
+// `aiAllowed` / `section` tell the UI whether the Helper is on for each question; the server enforces it regardless.
+const questionsForCandidate = (sequence, typeOfInterview) =>
+  sequence.questions.map((q, i) => ({
+    prompt: q.prompt,
+    options: q.options || null,
+    trapClaim: q.trapClaim || null,
+    aiAllowed: isAiAllowed(q, typeOfInterview),
+    section: usesAiSplit(typeOfInterview) ? sectionFor(i) : null,
+  }));
 
 const helperMessagesFor = (attempt, stage) =>
   attempt.helperMessages.filter((m) => m.stage === stage).map((m) => ({ role: m.role, content: m.content }));
@@ -23,10 +30,18 @@ function attemptPayload(attempt, assessment) {
   return {
     attempt: { id: attempt._id, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, typeOfInterview: assessment.typeOfInterview },
     durationMinutes: assessment.durationMinutes,
-    questions: questionsForCandidate(assessment.questionSequence),
+    questions: questionsForCandidate(assessment.questionSequence, assessment.typeOfInterview),
+    format: usesAiSplit(assessment.typeOfInterview) ? { ...AI_SPLIT } : null,
     answers: attempt.answers, // already-submitted stages, so a refresh resumes where they left off
-    // Helper state for the current stage only.
-    helper: { locked: attempt.lockedStages.includes(current), messages: helperMessagesFor(attempt, current) },
+    // Helper state for the current stage only. On a no-AI stage it is permanently unavailable.
+    helper: (() => {
+      const aiAllowed = isAiAllowed(assessment.questionSequence.questions[current], assessment.typeOfInterview);
+      return {
+        available: aiAllowed,
+        locked: !aiAllowed || attempt.lockedStages.includes(current),
+        messages: aiAllowed ? helperMessagesFor(attempt, current) : [],
+      };
+    })(),
     // Lets the browser correct for its own clock being off when showing the countdown.
     now: new Date(),
   };
@@ -146,7 +161,12 @@ async function gradeAndSummarize(attemptId) {
 
   // Only what the candidate may see: per-stage score + reason and the overall feedback.
   return {
-    stages: graded.map((e) => ({ stage: e.stage, score: e.score, rationale: e.rationale })),
+    stages: graded.map((e) => ({
+      stage: e.stage,
+      score: e.score,
+      rationale: e.rationale,
+      aiAllowed: isAiAllowed(questions[e.stage], assessment.typeOfInterview),
+    })),
     overallFeedback: attempt.overallFeedback ?? null,
   };
 }
@@ -178,6 +198,16 @@ exports.joinAssessment = async (req, res, next) => {
       return res.status(409).json({
         error: "This assessment is misconfigured. Please ask the recruiter to create a new one.",
       });
+    }
+
+    if (usesAiSplit(assessment.typeOfInterview)) {
+      const problem = validateAiSplit(assessment.questionSequence.questions);
+      if (problem) {
+        console.error(`Assessment ${assessment._id} has an invalid 5+5 AI split: ${problem}`);
+        return res.status(409).json({
+          error: "This assessment is misconfigured. Please ask the recruiter to create a new one.",
+        });
+      }
     }
 
     if (
@@ -240,6 +270,14 @@ exports.askHelperHint = async (req, res, next) => {
     if (isAptitude(typeOfInterview)) {
       return res.status(403).json({ error: "The Helper isn't available in aptitude tests" });
     }
+    // Server-side enforcement: no AI call is ever made for a question that isn't AI-enabled,
+    // whatever the client does. Checked before any validation, rate use or AI service call.
+    if (!isAiAllowed(questions[current], typeOfInterview)) {
+      return res.status(403).json({
+        error: `AI help is not allowed on question ${current + 1}. It is only enabled for questions ${AI_SPLIT.noAi + 1}-${AI_SPLIT.total}.`,
+        code: "AI_NOT_ALLOWED",
+      });
+    }
 
     const message = typeof req.body.message === "string" ? req.body.message.trim() : "";
     if (!message) return res.status(400).json({ error: "Type a question for the Helper" });
@@ -276,6 +314,7 @@ exports.askHelperHint = async (req, res, next) => {
         lockedStages: { $ne: current },
       },
       {
+        $addToSet: { aiUsedStages: current },
         $push: {
           helperMessages: {
             $each: [
@@ -300,10 +339,12 @@ exports.lockHelper = async (req, res, next) => {
   try {
     const loaded = await loadActiveAttempt(req, res);
     if (!loaded) return;
-    const { attempt, current, typeOfInterview } = loaded;
+    const { attempt, questions, current, typeOfInterview } = loaded;
     if (isAptitude(typeOfInterview)) {
       return res.status(403).json({ error: "The Helper isn't available in aptitude tests" });
     }
+    // No-AI stage: the Helper is already permanently off, so there is nothing to lock.
+    if (!isAiAllowed(questions[current], typeOfInterview)) return res.json({ locked: true });
 
     await Attempt.updateOne({ _id: attempt._id, submittedAt: { $exists: false } }, { $addToSet: { lockedStages: current } });
     res.json({ locked: true });

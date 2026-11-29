@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { usesAiSplit, AI_SPLIT } = require("../config/interviewTypes");
 
 const assessmentSchema = new mongoose.Schema(
   {
@@ -21,6 +22,8 @@ assessmentSchema.methods.toPublic = function () {
     durationMinutes: this.durationMinutes,
     typeOfInterview: this.typeOfInterview,
     status: this.status,
+    // 10-question format for SDE / Non-SDE: 5 without AI, then 5 with AI.
+    format: usesAiSplit(this.typeOfInterview) ? { ...AI_SPLIT } : undefined,
     createdAt: this.createdAt,
     // Only present when questionSequence was populated.
     questionSequence: this.questionSequence?.name

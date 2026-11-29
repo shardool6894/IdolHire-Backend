@@ -3,6 +3,7 @@
 require("dotenv").config();
 const mongoose = require("mongoose");
 const QuestionSequence = require("../models/questionSequence");
+const { AI_SPLIT, validateAiSplit } = require("../config/interviewTypes");
 
 const q = (prompt, guidance) => ({ prompt, guidance });
 
@@ -30,6 +31,32 @@ const sequences = [
       "Fit-up describes how well the parts line up before welding, including the root gap between them. A fixture holds the parts in position. A welding procedure specification, or WPS, records the parameters that have been qualified for a particular weld.",
       "A macro etch is a way of examining a polished and etched cross section of a weld to see its penetration, fusion and bead profile. Destructive tests such as bend tests and non destructive tests such as dye penetrant are used to check weld quality.",
     ].join("\n\n"),
+    // 10 questions: Part 1 (Q1-Q5) has NO AI help, Part 2 (Q6-Q10) has AI help.
+    // `questions` + `extraQuestions` are the pool; noAiOrder / aiOrder pick indices into it (see build step below).
+    noAiOrder: [0, 1, 5, 6, 7],
+    aiOrder: [2, 3, 4, 8, 9],
+    extraQuestions: [
+      q(
+        "Define heat input in arc welding. Which process parameters determine it, and how would raising or lowering each one change the bead and the heat affected zone?",
+        "Heat input = (voltage x current x 60) / (travel speed x 1000) in kJ/mm, times process efficiency. Higher current/voltage or slower travel raises it: wider bead, deeper penetration, bigger HAZ, more distortion, possible loss of toughness. Lower heat input risks lack of fusion and fast cooling. Credit linking it to interpass limits."
+      ),
+      q(
+        "What is a welding procedure specification (WPS), and why must a robotic weld program stay within it? What would you do if production needs a parameter outside the qualified range?",
+        "A WPS records qualified parameters (process, gas, wire, current/voltage ranges, travel speed, preheat, interpass) backed by a procedure qualification record. Programs outside it are unqualified welds. Correct response: don't change unilaterally; request a requalification or new WPS, trial welds and testing, approval by the responsible welding engineer."
+      ),
+      q(
+        "Before a technician enters a robotic welding cell to troubleshoot a fault, which safeguards and procedures must be in place, and why?",
+        "Lockout/tagout of robot and power source, stopping stored energy, safety interlocks/light curtains/fence not bypassed, a safe teach-pendant procedure, PPE (shade-rated eye protection, flame-resistant clothing, gloves), fume extraction and ventilation, hot-metal and UV hazards, gas cylinder security. Credit stating a clear order of steps."
+      ),
+      q(
+        "Design a quality-assurance plan for structural beams welded in this cell. Which inspections would you do on every part, which by sampling, and which only during setup or qualification?",
+        "Every part: visual inspection and dimensional/gauge checks, with parameter and traceability logging. Sampling: dye penetrant or magnetic particle, with a frequency based on risk. Setup/qualification and periodic audits: macro-etch, bend tests, radiography/ultrasonic testing. Credit tying frequency to the customer code, failure consequence and process capability."
+      ),
+      q(
+        "The cell takes 4 minutes per part and the arc is on only about 35% of that time. Propose three changes to raise arc-on time, and say what you would measure to confirm each helped.",
+        "Candidates: shorten non-weld robot travel/air moves, dual-station fixture so loading overlaps welding, faster clamping, fewer torch cleaning/tip changes via better consumables, optimized weld sequence. Measures: arc-on percentage, cycle time per part, first-pass yield, downtime logs. Credit not trading away quality for speed."
+      ),
+    ],
     questions: [
       q(
         "You're programming a robotic GMAW (MIG) cell to weld carbon-steel structural beams. Recommend a baseline shielding gas and justify it in terms of arc behavior and bead quality.",
@@ -68,6 +95,47 @@ const sequences = [
       "A grid can be treated as a graph where each cell is a node and neighbouring cells are connected. Depth first search follows one path as far as it goes before backing up, using recursion or a stack. Breadth first search visits nodes in rings of increasing distance, using a queue. Either one needs a record of visited nodes to avoid going in circles.",
       "Edge cases worth testing are the empty input, a single element, duplicate values, all elements equal, and the largest allowed input. Deep recursion can overflow the call stack, which is why some solutions use an explicit stack or queue instead.",
     ].join("\n\n"),
+    // 10 questions: Part 1 (Q1-Q5) has NO AI help, Part 2 (Q6-Q10) has AI help.
+    noAiOrder: [0, 1, 2, 5, 6],
+    aiOrder: [3, 4, 7, 8, 9],
+    extraQuestions: [
+      {
+        axis: "Arrays & Two Pointers",
+        prompt:
+          "Merge two sorted integer arrays into one sorted array in O(n + m) time without calling a sort function. Print the result for ([1, 3, 5], [2, 4, 6]) and ([], [1]), and state the complexity.",
+        guidance:
+          "Strong: two pointers, repeatedly take the smaller head, then append the leftover tail. O(n + m) time and space. Expected output: [1, 2, 3, 4, 5, 6] and [1]. Concatenating then sorting is O(k log k) and scores lower. Credit empty-array and duplicate handling.",
+      },
+      {
+        axis: "Strings & Hashing",
+        prompt:
+          "Return whether two strings are anagrams of each other. Print the result for (\"listen\", \"silent\") and (\"rat\", \"car\"), and state the complexity.",
+        guidance:
+          "Strong: compare character counts (hash map or fixed 26-slot array): O(n) time, O(1) extra space for a fixed alphabet. Sorting both strings is O(n log n) and acceptable. Expected output: true, false. Credit an early length check and a note on case and Unicode.",
+      },
+      {
+        axis: "Heaps & Frequency",
+        prompt:
+          "Given an integer array and k, return the k most frequent elements (any order). Print the result for ([1, 1, 1, 2, 2, 3], 2) and state the time and space complexity.",
+        guidance:
+          "Strong: count with a hash map, then either a size-k min-heap (O(n log k)) or bucket sort by frequency (O(n)). Sorting all counts is O(n log n), acceptable. Expected output: [1, 2]. Credit the trade-off between heap and bucket approaches and handling of ties.",
+      },
+      {
+        axis: "Design",
+        prompt:
+          "Implement an LRU cache with get(key) and put(key, value) that both run in O(1) average time. Use capacity 2 and print the results of: put(1,1), put(2,2), get(1), put(3,3), get(2), get(3).",
+        guidance:
+          "Strong: a hash map plus a doubly linked list (or an ordered map) so lookups and recency updates are O(1); evict the least recently used on overflow. Expected get outputs: 1, -1, 3. Using only a list or array gives O(n) operations. Credit updating recency on get and on put of an existing key.",
+      },
+      {
+        axis: "Trees",
+        prompt: [
+          "A binary tree is given as the level-order list [3, 9, 20, null, null, 15, 7]. Build it, then print its maximum depth and its level-order traversal grouped by level, and state the complexity.",
+        ].join("\n"),
+        guidance:
+          "Strong: BFS with a queue processing one level at a time, or recursive DFS for depth. Expected output: depth 3 and [[3], [9, 20], [15, 7]]. O(n) time; O(w) space for BFS (w = max width) or O(h) for DFS. Credit empty-tree handling and noting recursion depth risk on skewed trees.",
+      },
+    ],
     questions: [
       {
         axis: "Arrays & Hashing",
@@ -199,6 +267,23 @@ const sequences = [
 
 ];
 
+// Turns `questions` + `extraQuestions` into the final ordered list for SDE / Non-SDE sequences:
+// Part 1 (no AI) first, then Part 2 (AI help), each question tagged with an explicit `aiAllowed`.
+function buildAiSplit(s) {
+  if (!s.noAiOrder) return s;
+  const pool = [...s.questions, ...s.extraQuestions];
+  const { noAiOrder, aiOrder, extraQuestions, ...rest } = s;
+  const questions = [
+    ...noAiOrder.map((i) => ({ ...pool[i], aiAllowed: false })),
+    ...aiOrder.map((i) => ({ ...pool[i], aiAllowed: true })),
+  ];
+  const problem = validateAiSplit(questions);
+  if (problem || noAiOrder.length !== AI_SPLIT.noAi || new Set([...noAiOrder, ...aiOrder]).size !== pool.length) {
+    throw new Error(`Bad AI split for "${s.name}": ${problem || "every question must be used exactly once"}`);
+  }
+  return { ...rest, questions };
+}
+
 // Old web-dev sequences. They are moved to the "General" domain, which no interview type can select,
 // so recruiters stop seeing them but nothing is deleted. Assessments already built on them will refuse
 // new candidates (joinAssessment returns 409); `npm run audit -- --close` closes those assessments.
@@ -211,10 +296,13 @@ async function main() {
   const retired = await QuestionSequence.updateMany({ name: { $in: RETIRED } }, { $set: { domain: "General" } });
   if (retired.modifiedCount) console.log(`Retired ${retired.modifiedCount} web-dev sequence(s) (domain set to General)`);
 
-  for (const s of sequences) {
+  for (const raw of sequences) {
+    const s = buildAiSplit(raw);
     // Upsert will overwrite the old mislabeled database objects with the correct domains
     await QuestionSequence.findOneAndUpdate({ name: s.name }, s, { upsert: true, runValidators: true });
-    console.log(`Seeded "${s.name}" (${s.questions.length} stages) [Domain: ${s.domain}]`);
+    const noAi = s.questions.filter((x) => x.aiAllowed === false).length;
+    const withAi = s.questions.filter((x) => x.aiAllowed === true).length;
+    console.log(`Seeded "${s.name}" (${s.questions.length} stages${s.domain === "Aptitude" ? "" : `: ${noAi} no-AI + ${withAi} AI`}) [Domain: ${s.domain}]`);
   }
   await mongoose.connection.close();
 }
