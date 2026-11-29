@@ -9,9 +9,10 @@ Module._load = function (req, ...a) {
   if (req === "mongoose") {
     class Schema {
       constructor(def) { this.def = def; this.methods = {}; }
+      index() { return this; }
     }
     Schema.Types = { ObjectId: "ObjectId" };
-    return { Schema, models: {}, model: (name, schema) => ({ schema, findOne: async () => null, create: async (d) => (created.push(d), { id: "u1", role: d.role, toPublic: () => ({ name: d.name }) }) }) };
+    return { Schema, models: {}, model: (name, schema) => ({ schema, findOne: async () => null, findOneAndUpdate: async () => ({}), create: async (d) => (created.push(d), { id: "u1", role: d.role, toPublic: () => ({ name: d.name }) }) }) };
   }
   if (req === "dotenv") return { config() {} };
   if (req === "bcryptjs") return { hashSync: () => "h", hash: async () => "h", compare: async () => false };

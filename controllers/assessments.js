@@ -307,8 +307,11 @@ exports.getAttemptDetail = async (req, res, next) => {
           autoGraded: isMultipleChoice,
           maxScore: perStage,
           trapClaim: q.trapClaim ?? null,
+          skipped: attempt.skippedStages.includes(i),
           answer:
-            isMultipleChoice && pickedIndex !== null
+            attempt.skippedStages.includes(i)
+              ? null
+              : isMultipleChoice && pickedIndex !== null
               ? `${String.fromCharCode(65 + pickedIndex)}. ${q.options[pickedIndex] ?? ""}`
               : (raw ?? null),
           score: evaluation?.score ?? null,

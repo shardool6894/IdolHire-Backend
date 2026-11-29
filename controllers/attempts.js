@@ -100,6 +100,13 @@ function gradeMultipleChoice(question, answer) {
 
 async function gradeStage(attempt, questions, stage, typeOfInterview) {
   const question = questions[stage];
+  if (attempt.skippedStages?.includes(stage)) {
+    await Attempt.updateOne(
+      { _id: attempt._id, "evaluations.stage": { $ne: stage } },
+      { $push: { evaluations: { stage, score: 0, rationale: "Question skipped." } } }
+    );
+    return;
+  }
   if (isAptitude(typeOfInterview)) {
     const { score, rationale } = gradeMultipleChoice(question, attempt.answers[stage]);
     await Attempt.updateOne(
@@ -400,6 +407,29 @@ exports.saveAnswer = async (req, res, next) => {
     }
 
     res.json({ saved: true, graded });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// POST /api/attempts/:id/skip  { questionIndex }
+// Skips the current stage in any test mode (AI or not). Final, like an answer: it is recorded as an empty
+// answer, scored 0 with no AI call, and the Helper locks for that stage.
+exports.skipQuestion = async (req, res, next) => {
+  try {
+    const loaded = await loadActiveAttempt(req, res);
+    if (!loaded) return;
+    const { attempt, questions, current, typeOfInterview } = loaded;
+    if (req.body.questionIndex !== current) return res.status(409).json({ error: "That isn't the current stage" });
+
+    const saved = await Attempt.findOneAndUpdate(
+      { _id: attempt._id, submittedAt: { $exists: false }, answers: { $size: current } },
+      { $push: { answers: "" }, $addToSet: { lockedStages: current, skippedStages: current } }
+    );
+    if (!saved) return res.status(409).json({ error: "That stage was already answered" });
+
+    await gradeStage(await Attempt.findById(attempt._id), questions, current, typeOfInterview);
+    res.json({ skipped: true });
   } catch (err) {
     next(err);
   }
