@@ -1,6 +1,6 @@
 const express = require("express");
 const rateLimit = require("express-rate-limit");
-const { joinAssessment, askHelperHint, lockHelper, saveAnswer, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
+const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
 const { requireAuth, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
@@ -34,6 +34,7 @@ const proctorLimiter = rateLimit({
 
 router.use(requireAuth, requireRole("candidate"));
 
+router.post("/preview", joinLimiter, previewAssessment);
 router.post("/join", joinLimiter, joinAssessment);
 router.post("/:id/helper", helperLimiter, askHelperHint);
 router.post("/:id/lock", lockHelper);

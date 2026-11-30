@@ -41,7 +41,8 @@ async function post(path, body, label) {
   return data;
 }
 
-// Hint for the current stage. `sequence` is a QuestionSequence document, `history` is this stage's
+// Hint for the current stage. Resolves to { reply, tokens } (tokens = what the model call used).
+// `sequence` is a QuestionSequence document, `history` is this stage's
 // earlier chat as [{ role: "candidate" | "helper", content }]. Sends only the question text and the
 // sequence's background material: never the recruiter's guidance.
 async function askHelper({ sequence, prompt, history, message }) {
@@ -56,7 +57,7 @@ async function askHelper({ sequence, prompt, history, message }) {
     "helper"
   );
   if (typeof data.reply !== "string" || !data.reply.trim()) throw new AiServiceError("The Helper didn't return an answer");
-  return data.reply;
+  return { reply: data.reply, tokens: Number.isFinite(data.tokens) ? Math.max(0, Math.round(data.tokens)) : 0 };
 }
 
 // Scores one written answer 0-5. `question` is a stage from the sequence, `previous` the already-graded
@@ -100,6 +101,7 @@ async function finalizeSession({ stages, helperMessages }) {
   );
   return {
     overallFeedback: data.overall_feedback,
+    improvementAreas: Array.isArray(data.improvement_areas) ? data.improvement_areas.filter((x) => typeof x === "string").slice(0, 4) : [],
     aiSteeringScore: data.ai_steering_score,
     aiSteeringRationale: data.ai_steering_rationale,
   };

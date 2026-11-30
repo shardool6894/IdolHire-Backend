@@ -38,7 +38,7 @@ fake("models/proctorEvent.js", { TYPES: [], create: async () => ({}) });
 fake("services/proctor.js", { logEvent: async () => {} });
 fake("services/aiService.js", {
   AiServiceError: class extends Error {},
-  askHelper: async () => { helperCalls++; return "a hint"; },
+  askHelper: async () => { helperCalls++; return { reply: "a hint", tokens: 0 }; },
 });
 
 const { askHelperHint, lockHelper } = require("../controllers/attempts");

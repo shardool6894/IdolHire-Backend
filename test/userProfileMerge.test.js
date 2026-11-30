@@ -47,7 +47,7 @@ test("registration requires a name", async () => {
 test("registration stores the cleaned name", async () => {
   const r = await run({ ...good, name: "  Ada   Lovelace " });
   assert.strictEqual(r.status, 201);
-  assert.strictEqual(created.at(-1).name, "Ada Lovelace");
+  assert.strictEqual(created.find((d) => d.name).name, "Ada Lovelace");
 });
 
 test("profile view: blank when no profile, name comes from the user", () => {

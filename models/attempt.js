@@ -42,6 +42,8 @@ const attemptSchema = new mongoose.Schema(
     // Filled in as answers are graded, and once more when the test is submitted.
     evaluations: { type: [evaluationSchema], default: [] },
     overallFeedback: { type: String }, // closing summary, safe to show the candidate
+    improvementAreas: { type: [String], default: [] }, // what to work on, safe to show the candidate
+    aiTokensUsed: { type: Number, default: 0, min: 0 }, // tokens the Helper used for this attempt
     aiSteeringScore: { type: Number, min: 1, max: 5 }, // how well they used the Helper (recruiter only)
     aiSteeringRationale: { type: String }, // recruiter only
   },

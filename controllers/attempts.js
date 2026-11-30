@@ -168,19 +168,64 @@ async function gradeAndSummarize(attemptId) {
     }
   }
 
-  // Only what the candidate may see: per-stage score + reason and the overall feedback.
+  // Only what the candidate may see: the closing summary, the flag count and how much they used the Helper.
+  // No questions, answers or per-stage scores.
+  const flagTotal = await ProctorEvent.countDocuments({ attempt: attempt._id, type: { $ne: "window_focus" } });
   return {
-    stages: graded.map((e) => ({
-      stage: e.stage,
-      score: e.score,
-      rationale: e.rationale,
-      aiAllowed: isAiAllowed(questions[e.stage], assessment.typeOfInterview),
-    })),
     overallFeedback: attempt.overallFeedback ?? null,
+    improvementAreas: attempt.improvementAreas ?? [],
+    flags: { total: flagTotal },
+    aiUsage: {
+      questionsAsked: attempt.helperMessages.filter((m) => m.role === "candidate").length,
+      tokensUsed: attempt.aiTokensUsed ?? 0,
+    },
   };
 }
 
 // ---------- controllers (candidate only) ----------
+
+// POST /api/attempts/preview  { token }
+// What the candidate sees on the instruction panel BEFORE starting: name, time, question count and AI help.
+// Read-only: it never creates an attempt or starts the clock. `started` is true when they already have one
+// running, so the page can resume it without showing the panel again.
+exports.previewAssessment = async (req, res, next) => {
+  try {
+    const { token } = req.body;
+    if (typeof token !== "string" || !token.trim()) {
+      return res.status(400).json({ error: "Enter the assessment token" });
+    }
+    const assessment = await Assessment.findOne({ token: token.trim().toUpperCase(), status: "OPEN" }).populate(
+      "questionSequence"
+    );
+    if (!assessment) return res.status(404).json({ error: "Invalid or closed assessment token" });
+    if (assessment.startsAt && Date.now() < assessment.startsAt.getTime()) {
+      return res.status(403).json({ error: "This assessment hasn't started yet.", code: "NOT_STARTED", startsAt: assessment.startsAt });
+    }
+
+    const attempt = await Attempt.findOne({ assessment: assessment._id, candidate: req.user._id }).select("submittedAt");
+    if (attempt?.submittedAt) return res.status(409).json({ error: "You have already submitted this assessment" });
+    if (!attempt && assessment.endsAt && Date.now() >= assessment.endsAt.getTime()) {
+      return res.status(409).json({ error: "This assessment has ended.", code: "ENDED" });
+    }
+
+    const questions = assessment.effectiveQuestions();
+    const type = assessment.typeOfInterview;
+    const aiQuestions = questions.filter((q) => isAiAllowed(q, type)).length;
+    // A scheduled end time caps the time a late starter gets.
+    const minutesToEnd = assessment.endsAt ? Math.max(1, Math.floor((assessment.endsAt.getTime() - Date.now()) / 60000)) : Infinity;
+    res.json({
+      name: assessment.questionSequence?.name ?? "Assessment",
+      typeOfInterview: type,
+      durationMinutes: Math.min(assessment.durationMinutes, minutesToEnd),
+      questionCount: questions.length,
+      aiQuestions,
+      firstAiQuestion: aiQuestions > 0 ? questions.length - aiQuestions + 1 : null,
+      started: Boolean(attempt),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
 
 // POST /api/attempts/join  { token }
 // Starts the candidate's attempt (and the clock), or resumes it if already started.
@@ -319,8 +364,9 @@ exports.askHelperHint = async (req, res, next) => {
     }
 
     let reply;
+    let tokens = 0;
     try {
-      reply = await ai.askHelper({ sequence, prompt: questions[current].prompt, history, message });
+      ({ reply, tokens } = await ai.askHelper({ sequence, prompt: questions[current].prompt, history, message }));
     } catch (err) {
       if (err instanceof ai.AiServiceError) {
         return res.status(err.status).json({ error: `The Helper isn't available right now (${err.message}).` });
@@ -339,6 +385,7 @@ exports.askHelperHint = async (req, res, next) => {
       },
       {
         $addToSet: { aiUsedStages: current },
+        $inc: { aiTokensUsed: tokens },
         $push: {
           helperMessages: {
             $each: [

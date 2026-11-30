@@ -5,6 +5,7 @@ const User = require("../models/user");
 const crypto = require("crypto");
 const { COOKIE_NAME, SESSION_IDLE_MS } = require("../middleware/auth");
 const { logEvent } = require("../services/proctor");
+const { trackLogin, trackLogout } = require("../services/sessionLog");
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -35,7 +36,7 @@ const isString = (v) => typeof v === "string";
 // Candidates get exactly one live session. The claim is atomic: it only succeeds if the account has no
 // session, or the existing one has been idle past SESSION_IDLE_MS, or the request carries that very session
 // (same browser signing in again). Otherwise the login is refused and logged.
-async function startSession(req, res, user, status = 200) {
+const startSession = trackLogin(async function startSession(req, res, user, status = 200) {
   const sid = crypto.randomUUID();
   if (user.role === "candidate") {
     let currentSid = null;
@@ -71,7 +72,7 @@ async function startSession(req, res, user, status = 200) {
   });
   res.cookie(COOKIE_NAME, token, { ...cookieBase, maxAge: SESSION_DAYS * 24 * 60 * 60 * 1000 });
   return res.status(status).json({ user: user.toPublic() });
-}
+});
 
 // Google usually sends a name; if not, fall back to the part of the email before the @ so the account has one.
 const googleName = (payload) =>
@@ -222,7 +223,7 @@ exports.googleAuth = async (req, res, next) => {
 exports.me = (req, res) => res.json({ user: req.user.toPublic() });
 
 // POST /api/auth/logout
-exports.logout = async (req, res) => {
+exports.logout = trackLogout(async (req, res) => {
   try {
     const payload = jwt.verify(req.cookies?.[COOKIE_NAME] || "", process.env.JWT_SECRET, { algorithms: ["HS256"] });
     if (payload.sid) await User.updateOne({ _id: payload.sub, "session.id": payload.sid }, { $unset: { session: "" } });
@@ -231,4 +232,4 @@ exports.logout = async (req, res) => {
   }
   res.clearCookie(COOKIE_NAME, cookieBase);
   res.json({ message: "Logged out" });
-};
+});

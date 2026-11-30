@@ -4,6 +4,7 @@ const Attempt = require("../models/attempt");
 const QuestionSequence = require("../models/questionSequence");
 const User = require("../models/user");
 const ProctorEvent = require("../models/proctorEvent");
+const SessionLog = require("../models/sessionLog");
 const { SESSION_IDLE_MS } = require("../middleware/auth");
 const { sendResume, apiUrl } = require("../services/resume");
 const {
@@ -288,6 +289,79 @@ exports.getResults = async (req, res, next) => {
   }
 };
 
+// One CSV cell. Quotes are doubled, and a leading = + - @ is defused so Excel can't run it as a formula.
+function csvCell(value) {
+  let s = value == null ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+const formatDuration = (from, to) => {
+  if (!from || !to) return "";
+  const secs = Math.max(0, Math.round((new Date(to) - new Date(from)) / 1000));
+  return `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s`;
+};
+
+// GET /api/assessments/:id/results.csv
+// Candidate results as a CSV (opens in Excel): id, name, email, mode, score, section scores, time taken,
+// submission status and AI usage (Helper questions asked and tokens used).
+exports.downloadResultsCsv = async (req, res, next) => {
+  try {
+    const assessment = await findOwned(req);
+    if (!assessment) return res.status(404).json({ error: "Assessment not found" });
+
+    const attempts = await Attempt.find({ assessment: assessment._id })
+      .populate("candidate", "email name")
+      .sort({ createdAt: 1 });
+    const now = new Date();
+    const effective = assessment.effectiveQuestions();
+    const total = effective.length;
+    const perStage = maxScorePerStage(assessment.typeOfInterview);
+    const split = usesAiSplit(assessment.typeOfInterview);
+    const part = (p) => (p && p.score != null ? `${p.score}/${p.maxScore}` : "");
+
+    const header = [
+      "Candidate ID", "Name", "Email", "Mode", "Score", "Max score", "Score without AI", "Score with AI",
+      "Started at", "Submitted at", "Time taken", "Submission status", "Questions answered",
+      "AI questions asked", "AI tokens used",
+    ];
+    const lines = [header.map(csvCell).join(",")];
+    for (const a of attempts) {
+      const breakdown = splitBreakdown(a, effective, assessment.typeOfInterview);
+      lines.push(
+        [
+          a.candidate?._id ?? "",
+          a.candidate?.name ?? "(deleted user)",
+          a.candidate?.email ?? "",
+          assessment.typeOfInterview,
+          totalScore(a),
+          total * perStage,
+          split ? part(breakdown?.noAi) : "n/a",
+          split ? part(breakdown?.ai) : "n/a",
+          a.startedAt?.toISOString() ?? "",
+          a.submittedAt?.toISOString() ?? "",
+          formatDuration(a.startedAt, a.submittedAt),
+          { complete: "Submitted", in_progress: "In progress", expired: "Time expired" }[attemptStatus(a, now)],
+          `${a.answers.length}/${total}`,
+          a.helperMessages.filter((m) => m.role === "candidate").length,
+          a.aiTokensUsed ?? 0,
+        ]
+          .map(csvCell)
+          .join(",")
+      );
+    }
+
+    res.set({
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="results-${assessment.token ?? assessment._id}.csv"`,
+      "Cache-Control": "no-store",
+    });
+    res.send("\uFEFF" + lines.join("\r\n") + "\r\n"); // BOM so Excel reads UTF-8 names correctly
+  } catch (err) {
+    next(err);
+  }
+};
+
 // GET /api/assessments/:id/results/:attemptId
 // One candidate's written answers, AI scores and Helper conversation, stage by stage, next to the recruiter's guidance notes.
 exports.getAttemptDetail = async (req, res, next) => {
@@ -317,6 +391,7 @@ exports.getAttemptDetail = async (req, res, next) => {
     }));
     res.json({
       proctorEvents,
+      sessions: (await loadSessionsByAttempt([attempt]))[String(attempt._id)] ?? [],
       profile: candidate?.profile ? candidate.profileToPublic({ resumeUrl }) : null,
       attempt: {
         id: attempt._id,
@@ -400,6 +475,25 @@ exports.getCandidateResume = async (req, res, next) => {
 
 // ---------- live dashboard / student monitoring ----------
 
+// Sign-ins of each attempt's candidate that overlap the attempt (login before it ended, logout after it began).
+// An open session has no logout yet: for those, `loggedOutAt` is null and `lastSeenAt` is the live user's last activity.
+async function loadSessionsByAttempt(attempts) {
+  const ids = [...new Set(attempts.map((a) => String(a.candidate?._id ?? a.candidate)).filter(Boolean))];
+  const logs = await SessionLog.find({ user: { $in: ids } }).sort({ loggedInAt: 1 }).lean();
+  const byUser = {};
+  for (const l of logs) (byUser[String(l.user)] ||= []).push(l);
+  return Object.fromEntries(
+    attempts.map((a) => {
+      const end = new Date(a.submittedAt ?? a.expiresAt).getTime();
+      const start = new Date(a.startedAt).getTime();
+      const mine = (byUser[String(a.candidate?._id ?? a.candidate)] ?? []).filter(
+        (l) => new Date(l.loggedInAt).getTime() <= end && (!l.loggedOutAt || new Date(l.loggedOutAt).getTime() >= start)
+      );
+      return [String(a._id), mine.map((l) => ({ loggedInAt: l.loggedInAt, loggedOutAt: l.loggedOutAt ?? null, endedBy: l.endedBy ?? null }))];
+    })
+  );
+}
+
 const MONITOR_STATUSES = ["attempting", "disconnected", "submitted", "time_up"];
 const MONITOR_PAGE = 50;
 
@@ -419,8 +513,10 @@ async function loadStudentRows(assessment) {
       ])
     ).map((r) => [String(r._id), r.n])
   );
+  const sessions = await loadSessionsByAttempt(attempts);
   const now = Date.now();
   return attempts.map((a) => {
+    const logs = sessions[String(a._id)] ?? [];
     const lastSeen = a.candidate?.session?.lastSeenAt ? new Date(a.candidate.session.lastSeenAt).getTime() : 0;
     const online = now - lastSeen < SESSION_IDLE_MS;
     const status = a.submittedAt ? "submitted" : now > new Date(a.expiresAt).getTime() ? "time_up" : online ? "attempting" : "disconnected";
@@ -429,7 +525,9 @@ async function loadStudentRows(assessment) {
       candidateId: String(a.candidate?._id ?? ""),
       name: a.candidate?.name ?? "(deleted user)",
       email: a.candidate?.email ?? "",
-      loggedInAt: a.candidate?.session?.loggedInAt ?? null,
+      loggedInAt: logs[0]?.loggedInAt ?? a.candidate?.session?.loggedInAt ?? null,
+      loggedOutAt: logs.length ? (logs.at(-1).loggedOutAt ?? null) : null,
+      sessions: logs,
       lastSeenAt: lastSeen ? new Date(lastSeen) : null,
       startedAt: a.startedAt,
       submittedAt: a.submittedAt ?? null,
@@ -502,4 +600,5 @@ exports.listStudents = async (req, res, next) => {
   }
 };
 
+exports._csv = { csvCell };
 exports._internals = { generateToken, attemptStatus };

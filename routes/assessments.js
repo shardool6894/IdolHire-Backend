@@ -3,7 +3,7 @@ const {
   createAssessment,
   listAssessments,
   updateAssessmentStatus,
-  getResults, getDashboard, listStudents,
+  getResults, getDashboard, listStudents, downloadResultsCsv,
   getAttemptDetail,
   getCandidateResume,
 } = require("../controllers/assessments");
@@ -20,6 +20,7 @@ router.patch("/:id", updateAssessmentStatus);
 router.get("/:id/dashboard", getDashboard);
 router.get("/:id/students", listStudents);
 router.get("/:id/results", getResults);
+router.get("/:id/results.csv", downloadResultsCsv);
 router.get("/:id/results/:attemptId", getAttemptDetail);
 router.get("/:id/results/:attemptId/resume", getCandidateResume);
 
