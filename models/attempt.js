@@ -21,21 +21,6 @@ const evaluationSchema = new mongoose.Schema(
   { _id: false }
 );
 
-// One press of "Run" in the code sandbox, kept for the coding data export.
-const codeRunSchema = new mongoose.Schema(
-  {
-    stage: { type: Number, required: true },
-    language: String,
-    status: String,
-    error: Boolean,
-    exitCode: Number,
-    timeMs: Number,
-    output: { type: String, maxlength: 2000 },
-    at: { type: Date, default: Date.now },
-  },
-  { _id: false }
-);
-
 // One candidate's go at one assessment.
 const attemptSchema = new mongoose.Schema(
   {
@@ -47,15 +32,11 @@ const attemptSchema = new mongoose.Schema(
     // Written answers, in stage order. Stages are answered one at a time and answers are
     // final, so this array only ever grows and `answers.length` is the current stage.
     answers: { type: [String], default: [] },
-    // When each answer was submitted (parallel to `answers`). Used for per-section time in the AI vs No-AI
-    // comparison. Attempts made before this existed have none, and their section times are left out.
-    answeredAt: { type: [Date], default: [] },
     // Stages where the Helper is locked (the candidate clicked "I'm ready to answer" or answered).
     // Stages the candidate chose to skip: stored as an empty answer, scored 0 without calling the AI.
     skippedStages: { type: [Number], default: [] },
     lockedStages: { type: [Number], default: [] },
     helperMessages: { type: [helperMessageSchema], default: [] },
-    codeRuns: { type: [codeRunSchema], default: [] }, // sandbox runs (capped at 200 per attempt)
     // Stages where the candidate actually asked the Helper something (only ever AI-enabled stages).
     aiUsedStages: { type: [Number], default: [] },
     // Filled in as answers are graded, and once more when the test is submitted.
