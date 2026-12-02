@@ -2,6 +2,7 @@
 const express = require("express");
 const rateLimit = require("express-rate-limit");
 const { requireAuth, requireRole } = require("../middleware/auth");
+const Attempt = require("../models/attempt");
 const { runCode, CodeRunnerError } = require("../services/codeRunner");
 
 const router = express.Router();
@@ -48,6 +49,22 @@ router.post("/execute", runLimiter, async (req, res, next) => {
     } catch (err) {
       if (err instanceof CodeRunnerError) return res.status(err.status).json({ error: err.message });
       throw err;
+    }
+
+    // Keep the run for the recruiter's coding export, against the attempt that is running now (its current
+    // question is the one being worked on). Best effort: a failure here must never break running code.
+    try {
+      const now = new Date();
+      const attempt = await Attempt.findOne({ candidate: req.user._id, submittedAt: { $exists: false }, expiresAt: { $gt: now } }).select("answers");
+      if (attempt) {
+        const run = {
+          stage: attempt.answers.length, language, status: String(result.status ?? ""), error: !!result.error,
+          exitCode: result.exitCode ?? undefined, timeMs: result.timeMs ?? undefined, output: String(result.output ?? "").slice(0, 2000), at: now,
+        };
+        await Attempt.updateOne({ _id: attempt._id }, { $push: { codeRuns: { $each: [run], $slice: -200 } } });
+      }
+    } catch (err) {
+      console.error("Could not record code run:", err.message);
     }
 
     res.json({ ...result, output: result.output.slice(0, MAX_OUTPUT_CHARS) });

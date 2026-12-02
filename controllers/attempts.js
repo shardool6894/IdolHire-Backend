@@ -460,7 +460,7 @@ exports.saveAnswer = async (req, res, next) => {
     // Answering also locks the Helper for the stage.
     const saved = await Attempt.findOneAndUpdate(
       { _id: attempt._id, submittedAt: { $exists: false }, answers: { $size: current } },
-      { $push: { answers: text }, $addToSet: { lockedStages: current } }
+      { $push: { answers: text, answeredAt: new Date() }, $addToSet: { lockedStages: current } }
     );
     if (!saved) return res.status(409).json({ error: "That stage was already answered" });
 
@@ -492,7 +492,7 @@ exports.skipQuestion = async (req, res, next) => {
 
     const saved = await Attempt.findOneAndUpdate(
       { _id: attempt._id, submittedAt: { $exists: false }, answers: { $size: current } },
-      { $push: { answers: "" }, $addToSet: { lockedStages: current, skippedStages: current } }
+      { $push: { answers: "", answeredAt: new Date() }, $addToSet: { lockedStages: current, skippedStages: current } }
     );
     if (!saved) return res.status(409).json({ error: "That stage was already answered" });
 
