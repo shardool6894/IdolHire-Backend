@@ -1,6 +1,6 @@
 const express = require("express");
 const rateLimit = require("express-rate-limit");
-const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
+const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runTests, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
 const { requireAuth, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
@@ -40,6 +40,7 @@ router.post("/:id/helper", helperLimiter, askHelperHint);
 router.post("/:id/lock", lockHelper);
 router.post("/:id/answers", saveAnswer);
 router.post("/:id/skip", skipQuestion);
+router.post("/:id/run-tests", rateLimit({ windowMs: 60_000, limit: 15, standardHeaders: true, legacyHeaders: false, keyGenerator: (req) => String(req.user._id), message: { error: "You're running tests too quickly. Wait a moment." } }), runTests);
 router.post("/:id/submit", submitAttempt);
 router.post("/:id/proctor", proctorLimiter, logProctorEvent);
 

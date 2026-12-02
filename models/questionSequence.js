@@ -9,6 +9,21 @@ const questionSchema = new mongoose.Schema(
     guidance: { type: String, trim: true, maxlength: 2000 },
     // Optional rubric axis for the scorer, e.g. "Technical Correctness". Blank = generic "Answer Quality".
     axis: { type: String, trim: true, maxlength: 60 },
+    // What the candidate does: "code" (editor + judged against testCases), "design" (long structured written
+    // answer, graded by the AI against `guidance` as a rubric) or "written". Unset = "code" in SDE, else "written".
+    kind: { type: String, enum: ["code", "design", "written"] },
+    // Judged like HackerRank/LeetCode: candidate code reads stdin and prints to stdout. Hidden cases are never
+    // sent to candidates. Score = 5 * passed / total.
+    testCases: {
+      type: [new mongoose.Schema({
+        input: { type: String, default: "", maxlength: 2_000_000 },
+        expected: { type: String, required: true, maxlength: 2_000_000 },
+        hidden: { type: Boolean, default: false },
+      }, { _id: false })],
+      default: undefined,
+    },
+    timeLimitMs: { type: Number, min: 500, max: 10000 },
+    memoryLimitKb: { type: Number, min: 16000, max: 512000 },
     // Optional claim from an "AI copilot" that the candidate is expected to scrutinise. Shown to the
     // candidate with the question, and given to the scorer.
     trapClaim: { type: String, trim: true, maxlength: 1000 },

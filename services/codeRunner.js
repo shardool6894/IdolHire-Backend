@@ -25,7 +25,7 @@ const LANGUAGE_NAMES = {
 
 // Judge0 status ids: 1 queued, 2 running, 3 accepted (ran fine), 5 time limit, 6 compile error,
 // 7-12 runtime errors, 13 internal error, 14 exec format error.
-const STATUS = { ACCEPTED: 3, TIME_LIMIT: 5, COMPILE_ERROR: 6, INTERNAL_ERROR: 13 };
+const STATUS = { ACCEPTED: 3, WRONG_ANSWER: 4, TIME_LIMIT: 5, COMPILE_ERROR: 6, INTERNAL_ERROR: 13 };
 
 class CodeRunnerError extends Error {
   constructor(message, status = 502) {
@@ -157,11 +157,18 @@ function buildOutput(r) {
 
 // Runs `code` and returns { output, exitCode, error, status, timeMs, memoryKb }. `error` is true for anything
 // other than a clean run (compile error, crash, time limit).
-async function runCode({ language, code, stdin }) {
+async function runCode({ language, code, stdin, expected, limits = {} }) {
   const result = await submit({
     language_id: await resolveLanguageId(language),
     source_code: encode(code),
     ...(stdin ? { stdin: encode(stdin) } : {}),
+    ...(expected !== undefined ? { expected_output: encode(expected) } : {}),
+    // Judge0 enforces these in its own sandbox (isolate): CPU/wall time in seconds, memory and file size in KB.
+    // Network and filesystem access are off by default on Judge0 and are left that way.
+    ...(limits.timeMs ? { cpu_time_limit: limits.timeMs / 1000, wall_time_limit: (limits.timeMs / 1000) * 2 + 1 } : {}),
+    ...(limits.memoryKb ? { memory_limit: limits.memoryKb } : {}),
+    max_file_size: 1024,
+    max_processes_and_or_threads: 30,
   });
 
   if (result.status.id === STATUS.INTERNAL_ERROR) {
@@ -175,6 +182,8 @@ async function runCode({ language, code, stdin }) {
     exitCode: result.exit_code ?? null,
     error: result.status.id !== STATUS.ACCEPTED,
     status: result.status.description,
+    statusId: result.status.id,
+    stdout: decode(result.stdout),
     timeMs: Number.isFinite(seconds) ? Math.round(seconds * 1000) : null,
     memoryKb: result.memory ?? null,
   };

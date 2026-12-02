@@ -3,6 +3,8 @@ const Attempt = require("../models/attempt");
 const ProctorEvent = require("../models/proctorEvent");
 const { logEvent } = require("../services/proctor");
 const ai = require("../services/aiService");
+const { judge, parseFenced, LANGUAGES } = require("../services/judge");
+const { CodeRunnerError } = require("../services/codeRunner");
 const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateSlots, sectionOf, splitFor, noAiCount, AI_SPLIT, isMultipleChoice } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
@@ -15,8 +17,16 @@ const MAX_HELPER_QUESTIONS_PER_STAGE = 10;
 
 // What a candidate is allowed to see: the prompt (and any AI-copilot claim), never the recruiter's guidance.
 // `aiAllowed` / `section` tell the UI whether the Helper is on for each question; the server enforces it regardless.
+const MAX_DESIGN_CHARS = 8000;
+const kindOf = (q, type) => q.kind || (type === "SDE" && !q.aptitude && !isMultipleChoice(q) ? "code" : "written");
+const sampleCases = (q) => (q.testCases || []).filter((t) => !t.hidden);
 const questionsForCandidate = (questions, typeOfInterview) =>
   questions.map((q, i) => ({
+    kind: kindOf(q, typeOfInterview),
+    // Only sample cases leave the server; hidden ones are just counted.
+    samples: sampleCases(q).map(({ input, expected }) => ({ input, expected })),
+    hiddenTests: (q.testCases || []).length - sampleCases(q).length,
+    timeLimitMs: q.timeLimitMs || undefined,
     prompt: q.prompt,
     options: q.options || null,
     trapClaim: q.trapClaim || null,
@@ -113,6 +123,19 @@ async function gradeStage(attempt, questions, stage, typeOfInterview) {
       { _id: attempt._id, "evaluations.stage": { $ne: stage } },
       { $push: { evaluations: { stage, score, rationale } } }
     );
+    return;
+  }
+  if (kindOf(question, typeOfInterview) === "code" && question.testCases?.length) {
+    const parsed = parseFenced(attempt.answers[stage]);
+    let score = 0, rationale = "Could not read the submitted code.";
+    if (parsed) {
+      const r = await judge({ ...parsed, question, cases: question.testCases }); // CodeRunnerError -> retried at submit
+      score = r.score;
+      const hid = r.results.filter((x) => x.hidden);
+      rationale = `Passed ${r.passed} of ${r.total} tests` + (hid.length ? ` (${hid.filter((x) => x.ok).length} of ${hid.length} hidden)` : "") +
+        (r.compileError ? ". Compilation failed." : r.results.find((x) => !x.ok) ? `. First failure: ${r.results.find((x) => !x.ok).status}.` : ".");
+    }
+    await Attempt.updateOne({ _id: attempt._id, "evaluations.stage": { $ne: stage } }, { $push: { evaluations: { stage, score, rationale } } });
     return;
   }
   const previous = attempt.evaluations
@@ -444,8 +467,9 @@ exports.saveAnswer = async (req, res, next) => {
     }
     const text = typeof answer === "string" ? answer.trim() : "";
     if (!text) return res.status(400).json({ error: "Write an answer before submitting" });
-    if (text.length > MAX_ANSWER_CHARS) {
-      return res.status(400).json({ error: `Answers can be at most ${MAX_ANSWER_CHARS} characters` });
+    const maxChars = questions[current].kind === "design" ? MAX_DESIGN_CHARS : MAX_ANSWER_CHARS;
+    if (text.length > maxChars) {
+      return res.status(400).json({ error: `Answers can be at most ${maxChars} characters` });
     }
     if (isMultipleChoice(questions[current])) {
       const picked = Number(text);
@@ -556,6 +580,32 @@ exports.logProctorEvent = async (req, res, next) => {
     }
     await logEvent({ userId: req.user._id, attemptId: attempt._id, type, details, meta, at, req });
     res.status(201).json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+};
+
+
+// POST /api/attempts/:id/run-tests  { language, code }
+// Runs the code against the current question's SAMPLE cases only (hidden ones run at submit). Not an answer.
+exports.runTests = async (req, res, next) => {
+  try {
+    const loaded = await loadActiveAttempt(req, res);
+    if (!loaded) return;
+    const { questions, current, typeOfInterview } = loaded;
+    const q = questions[current];
+    const { language, code } = req.body;
+    const cases = sampleCases(q);
+    if (kindOf(q, typeOfInterview) !== "code" || !cases.length) return res.status(400).json({ error: "This question has no sample tests" });
+    if (!LANGUAGES.has(language)) return res.status(400).json({ error: "Unsupported language." });
+    if (typeof code !== "string" || !code.trim() || code.length > MAX_ANSWER_CHARS) return res.status(400).json({ error: "Invalid code." });
+    try {
+      const r = await judge({ language, code, question: q, cases, reveal: true });
+      res.json({ passed: r.passed, total: r.total, results: r.results });
+    } catch (err) {
+      if (err instanceof CodeRunnerError) return res.status(err.status).json({ error: err.message });
+      throw err;
+    }
   } catch (err) {
     next(err);
   }
