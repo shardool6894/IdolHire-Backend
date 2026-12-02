@@ -3,7 +3,7 @@ const Attempt = require("../models/attempt");
 const ProctorEvent = require("../models/proctorEvent");
 const { logEvent } = require("../services/proctor");
 const ai = require("../services/aiService");
-const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateSlots, sectionFor, splitFor, noAiCount, AI_SPLIT } = require("../config/interviewTypes");
+const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateSlots, sectionOf, splitFor, noAiCount, AI_SPLIT, isMultipleChoice } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 // Network lag / slow clocks: accept an action that lands this long after expiry.
@@ -21,7 +21,7 @@ const questionsForCandidate = (questions, typeOfInterview) =>
     options: q.options || null,
     trapClaim: q.trapClaim || null,
     aiAllowed: isAiAllowed(q, typeOfInterview),
-    section: usesAiSplit(typeOfInterview) ? sectionFor(i, noAiCount(questions)) : null,
+    section: usesAiSplit(typeOfInterview) ? sectionOf(questions, i) : null,
   }));
 
 const helperMessagesFor = (attempt, stage) =>
@@ -33,7 +33,7 @@ function attemptPayload(attempt, assessment) {
     attempt: { id: attempt._id, startedAt: attempt.startedAt, expiresAt: attempt.expiresAt, typeOfInterview: assessment.typeOfInterview },
     durationMinutes: assessment.durationMinutes,
     questions: questionsForCandidate(assessment.effectiveQuestions(), assessment.typeOfInterview),
-    format: usesAiSplit(assessment.typeOfInterview) ? splitFor(assessment.effectiveQuestions().length) : null,
+    format: usesAiSplit(assessment.typeOfInterview) ? assessment.toPublic().format : null,
     answers: attempt.answers, // already-submitted stages, so a refresh resumes where they left off
     // Helper state for the current stage only. On a no-AI stage it is permanently unavailable.
     helper: (() => {
@@ -107,7 +107,7 @@ async function gradeStage(attempt, questions, stage, typeOfInterview) {
     );
     return;
   }
-  if (isAptitude(typeOfInterview)) {
+  if (isMultipleChoice(question)) {
     const { score, rationale } = gradeMultipleChoice(question, attempt.answers[stage]);
     await Attempt.updateOne(
       { _id: attempt._id, "evaluations.stage": { $ne: stage } },
@@ -132,7 +132,8 @@ async function gradeAndSummarize(attemptId) {
   let attempt = await Attempt.findById(attemptId);
   const assessment = await Assessment.findById(attempt.assessment).populate("questionSequence");
   const questions = assessment.effectiveQuestions();
-  const aptitude = isAptitude(assessment.typeOfInterview);
+  // Pure multiple-choice (legacy Aptitude assessments) has no AI summary; mixed interviews do, over their written stages.
+  const aptitude = questions.length > 0 && questions.every(isMultipleChoice);
 
   for (let stage = 0; stage < attempt.answers.length; stage++) {
     if (attempt.evaluations.some((e) => e.stage === stage)) continue;
@@ -155,12 +156,17 @@ async function gradeAndSummarize(attemptId) {
     attempt = await Attempt.findById(attemptId);
   }
 
-  if (!aptitude && graded.length > 0 && !attempt.overallFeedback) {
+  const written = graded.filter((e) => !isMultipleChoice(questions[e.stage]));
+  if (!aptitude && written.length > 0 && !attempt.overallFeedback) {
     try {
       const summary = await ai.finalizeSession({
-        stages: graded.map((e) => ({ stage: e.stage, axis: questions[e.stage]?.axis, score: e.score, rationale: e.rationale })),
+        stages: written.map((e) => ({ stage: e.stage, axis: questions[e.stage]?.axis, score: e.score, rationale: e.rationale })),
         helperMessages: attempt.helperMessages.slice(-300).map((m) => ({ role: m.role, content: m.content })),
       });
+      const mcq = graded.filter((e) => isMultipleChoice(questions[e.stage]));
+      if (mcq.length && summary.overallFeedback) {
+        summary.overallFeedback = `Aptitude: ${mcq.reduce((s, e) => s + e.score, 0)} of ${mcq.length} correct. ${summary.overallFeedback}`;
+      }
       await Attempt.updateOne({ _id: attemptId }, { $set: summary });
       attempt = await Attempt.findById(attemptId);
     } catch (err) {
@@ -219,6 +225,7 @@ exports.previewAssessment = async (req, res, next) => {
       durationMinutes: Math.min(assessment.durationMinutes, minutesToEnd),
       questionCount: questions.length,
       aiQuestions,
+      aptitudeQuestions: questions.filter((q) => q.aptitude).length,
       firstAiQuestion: aiQuestions > 0 ? questions.length - aiQuestions + 1 : null,
       started: Boolean(attempt),
     });
@@ -274,8 +281,7 @@ exports.joinAssessment = async (req, res, next) => {
     }
 
     if (
-      isAptitude(assessment.typeOfInterview) &&
-      !assessment.questionSequence.questions.every(
+      !assessment.effectiveQuestions().filter((q) => isAptitude(assessment.typeOfInterview) || q.aptitude).every(
         (q) => Array.isArray(q.options) && Number.isInteger(q.correctIndex) && q.correctIndex < q.options.length
       )
     ) {
@@ -441,7 +447,7 @@ exports.saveAnswer = async (req, res, next) => {
     if (text.length > MAX_ANSWER_CHARS) {
       return res.status(400).json({ error: `Answers can be at most ${MAX_ANSWER_CHARS} characters` });
     }
-    if (isAptitude(typeOfInterview)) {
+    if (isMultipleChoice(questions[current])) {
       const picked = Number(text);
       const optionCount = questions[current].options?.length ?? 0;
       if (!/^\d+$/.test(text) || picked >= optionCount) {

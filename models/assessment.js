@@ -12,6 +12,18 @@ const overrideSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// Snapshot of the aptitude (multiple-choice) questions chosen at creation. They run first in every interview.
+const aptitudeQuestionSchema = new mongoose.Schema(
+  {
+    prompt: { type: String, required: true },
+    options: { type: [String], required: true },
+    correctIndex: { type: Number, required: true },
+    axis: { type: String },
+    guidance: { type: String },
+  },
+  { _id: false }
+);
+
 const assessmentSchema = new mongoose.Schema(
   {
     recruiter: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
@@ -29,6 +41,7 @@ const assessmentSchema = new mongoose.Schema(
     // How many questions are asked. Unset on assessments created before this existed (they ask the whole sequence).
     questionCount: { type: Number, min: 1, max: MAX_QUESTIONS },
     questionOverrides: { type: [overrideSchema], default: [] },
+    aptitudeQuestions: { type: [aptitudeQuestionSchema], default: [] },
   },
   { timestamps: true }
 );
@@ -48,7 +61,8 @@ assessmentSchema.methods.phase = function (now = Date.now()) {
 assessmentSchema.methods.effectiveQuestions = function () {
   const base = (this.questionSequence?.questions ?? []).map((q) => (typeof q.toObject === "function" ? q.toObject() : { ...q }));
   if (!usesAiSplit(this.typeOfInterview)) return base.slice(0, this.questionCount ?? base.length);
-  return buildSlots(base, this.questionCount ?? base.length, this.questionOverrides ?? []);
+  const aptitude = (this.aptitudeQuestions ?? []).map((q) => ({ ...(typeof q.toObject === "function" ? q.toObject() : q), aptitude: true, aiAllowed: false }));
+  return [...aptitude, ...buildSlots(base, this.questionCount ?? base.length, this.questionOverrides ?? [])];
 };
 
 // Only these fields ever leave the server.
@@ -63,9 +77,10 @@ assessmentSchema.methods.toPublic = function () {
     endsAt: this.endsAt ?? null,
     phase: this.phase(),
     questionCount: this.questionCount ?? (usesAiSplit(this.typeOfInterview) ? AI_SPLIT.total : null),
+    aptitudeCount: this.aptitudeQuestions?.length ?? 0,
     customQuestionCount: this.questionOverrides?.length ?? 0,
     // SDE / Non-SDE: the first half without AI, then the rest with AI.
-    format: usesAiSplit(this.typeOfInterview) ? splitFor(this.questionCount ?? AI_SPLIT.total) : undefined,
+    format: usesAiSplit(this.typeOfInterview) ? { aptitude: this.aptitudeQuestions?.length ?? 0, ...splitFor(this.questionCount ?? AI_SPLIT.total) } : undefined,
     createdAt: this.createdAt,
     // Only present when questionSequence was populated.
     questionSequence: this.questionSequence?.name

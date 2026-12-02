@@ -11,9 +11,20 @@ const DOMAIN_FOR_TYPE = {
   Aptitude: "Aptitude",
 };
 
-const INTERVIEW_TYPES = Object.keys(DOMAIN_FOR_TYPE);
+// Aptitude is no longer an interview type of its own: it is the first section of every SDE / Non-SDE
+// interview (flow: Aptitude -> without AI -> with AI). "Aptitude" stays in DOMAIN_FOR_TYPE only so
+// assessments created before this change keep working, and so the aptitude question banks can be listed.
+const CREATABLE_TYPES = ["SDE", "Non-SDE"];
+const INTERVIEW_TYPES = CREATABLE_TYPES;
 
-const isInterviewType = (value) => typeof value === "string" && Object.hasOwn(DOMAIN_FOR_TYPE, value);
+const isInterviewType = (value) => typeof value === "string" && CREATABLE_TYPES.includes(value);
+const APTITUDE_DOMAIN = "Aptitude";
+const MAX_APTITUDE_QUESTIONS = 30;
+const isMultipleChoice = (q) => Array.isArray(q?.options) && q.options.length > 0;
+// 1 point for a multiple-choice question, 5 for a written one.
+const maxScoreFor = (questions) => questions.reduce((sum, q) => sum + (isMultipleChoice(q) ? 1 : 5), 0);
+// "aptitude" | "no-ai" | "ai" for question i of a built list.
+const sectionOf = (questions, i) => (questions[i]?.aptitude === true ? "aptitude" : questions[i]?.aiAllowed === true ? "ai" : "no-ai");
 
 const domainFor = (typeOfInterview) => DOMAIN_FOR_TYPE[typeOfInterview];
 
@@ -41,7 +52,7 @@ const splitFor = (total) => {
   const noAi = Math.ceil(total / 2);
   return { noAi, ai: total - noAi, total };
 };
-const noAiCount = (questions) => questions.filter((q) => q.aiAllowed !== true).length;
+const noAiCount = (questions) => questions.filter((q) => q.aiAllowed !== true && q.aptitude !== true).length;
 
 // The n question slots of an interview of a split type. `overrides` are { index, prompt, guidance, axis }.
 // A slot with nothing seeded and no override has no `prompt`.
@@ -111,6 +122,6 @@ function validateQuestionOverrides(input, total = AI_SPLIT.total) {
 const sectionFor = (index, noAi = AI_SPLIT.noAi) => (index < noAi ? "no-ai" : "ai");
 
 module.exports = {
-  INTERVIEW_TYPES, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
+  INTERVIEW_TYPES, CREATABLE_TYPES, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice, maxScoreFor, sectionOf, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
   AI_SPLIT, MAX_QUESTIONS, splitFor, noAiCount, buildSlots, validateSlots, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
 };

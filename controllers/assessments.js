@@ -8,7 +8,7 @@ const SessionLog = require("../models/sessionLog");
 const { SESSION_IDLE_MS } = require("../middleware/auth");
 const { sendResume, apiUrl } = require("../services/resume");
 const {
-  isInterviewType, domainFor, sequenceMatchesType, maxScorePerStage,
+  isInterviewType, domainFor, sequenceMatchesType, maxScoreFor, sectionOf, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice,
   usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT, validateQuestionOverrides,
   MAX_QUESTIONS, noAiCount, buildSlots, validateSlots,
 } = require("../config/interviewTypes");
@@ -37,20 +37,18 @@ const totalScore = (attempt) =>
 // Independent (Part 1, no AI) vs AI-assisted (Part 2) performance, or null for types without the split.
 function splitBreakdown(attempt, questions, typeOfInterview) {
   if (!usesAiSplit(typeOfInterview)) return null;
-  const perStage = maxScorePerStage(typeOfInterview);
   const part = (section) => {
-    const noAi = noAiCount(questions);
-    const idx = questions.map((_, i) => i).filter((i) => sectionFor(i, noAi) === section);
+    const idx = questions.map((_, i) => i).filter((i) => sectionOf(questions, i) === section);
     const evals = attempt.evaluations.filter((e) => idx.includes(e.stage));
     return {
       total: idx.length,
       answered: idx.filter((i) => i < attempt.answers.length).length,
       score: evals.length ? evals.reduce((s, e) => s + e.score, 0) : null,
-      maxScore: idx.length * perStage,
+      maxScore: maxScoreFor(idx.map((i) => questions[i])),
       aiQuestionsUsed: idx.filter((i) => attempt.aiUsedStages.includes(i)).length,
     };
   };
-  return { noAi: part("no-ai"), ai: part("ai") };
+  return { aptitude: part("aptitude"), noAi: part("no-ai"), ai: part("ai") };
 }
 
 // Not stored: derived from the timestamps so it can never go stale.
@@ -77,7 +75,8 @@ async function findOwned(req) {
 exports.listQuestionSequences = async (req, res, next) => {
   try {
     const { typeOfInterview } = req.query;
-    if (!isInterviewType(typeOfInterview)) {
+    // "Aptitude" is accepted here only to list the multiple-choice banks offered as the first section.
+    if (!isInterviewType(typeOfInterview) && typeOfInterview !== "Aptitude") {
       return res.status(400).json({ error: "Pick an interview type" });
     }
 
@@ -125,7 +124,7 @@ function parseSchedule(body, current = {}) {
 // POST /api/assessments  { typeOfInterview, questionSequenceId, durationMinutes }
 exports.createAssessment = async (req, res, next) => {
   try {
-    const { questionSequenceId, durationMinutes, typeOfInterview, customQuestions } = req.body;
+    const { questionSequenceId, durationMinutes, typeOfInterview, customQuestions, aptitudeSequenceId } = req.body;
     const requestedCount = req.body.questionCount;
 
     if (!isInterviewType(typeOfInterview)) {
@@ -179,6 +178,20 @@ exports.createAssessment = async (req, res, next) => {
       if (problem) return res.status(400).json({ error: `${problem}. Write your own question for each slot the sequence can't fill.` });
     }
 
+    // Aptitude section: the first questions of every interview, picked from an Aptitude (multiple-choice) bank.
+    const requestedApt = req.body.aptitudeCount;
+    if (typeof aptitudeSequenceId !== "string" || !OBJECT_ID_RE.test(aptitudeSequenceId)) {
+      return res.status(400).json({ error: "Pick an aptitude question set" });
+    }
+    const aptSeq = await QuestionSequence.findById(aptitudeSequenceId).select("domain questions").lean();
+    if (!aptSeq || aptSeq.domain !== APTITUDE_DOMAIN) return res.status(404).json({ error: "Aptitude question set not found" });
+    const aptPool = aptSeq.questions.filter((q) => isMultipleChoice(q) && Number.isInteger(q.correctIndex) && q.correctIndex < q.options.length);
+    const aptitudeCount = requestedApt === undefined || requestedApt === null ? aptPool.length : requestedApt;
+    if (!Number.isInteger(aptitudeCount) || aptitudeCount < 1 || aptitudeCount > Math.min(aptPool.length, MAX_APTITUDE_QUESTIONS)) {
+      return res.status(400).json({ error: `Aptitude questions must be a whole number from 1 to ${Math.min(aptPool.length, MAX_APTITUDE_QUESTIONS)}` });
+    }
+    const aptitudeQuestions = aptPool.slice(0, aptitudeCount).map((q) => ({ prompt: q.prompt, options: q.options, correctIndex: q.correctIndex, axis: q.axis, guidance: q.guidance }));
+
     // Token collisions are very unlikely, but the unique index is the real guard: retry if one hits.
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
@@ -189,6 +202,7 @@ exports.createAssessment = async (req, res, next) => {
           durationMinutes,
           questionCount,
           questionOverrides: overrides.value,
+          aptitudeQuestions,
           ...schedule.value,
           token: generateToken(),
         });
@@ -263,7 +277,6 @@ exports.getResults = async (req, res, next) => {
     const now = new Date();
     const effective = assessment.effectiveQuestions();
     const total = effective.length;
-    const perStage = maxScorePerStage(assessment.typeOfInterview);
     res.json({
       assessment: assessment.toPublic(),
       results: attempts.map((a) => ({
@@ -277,7 +290,7 @@ exports.getResults = async (req, res, next) => {
         answered: a.answers.length,
         total,
         score: totalScore(a),
-        maxScore: total * perStage,
+        maxScore: maxScoreFor(effective),
         breakdown: splitBreakdown(a, effective, assessment.typeOfInterview),
         startedAt: a.startedAt,
         submittedAt: a.submittedAt,
@@ -316,12 +329,11 @@ exports.downloadResultsCsv = async (req, res, next) => {
     const now = new Date();
     const effective = assessment.effectiveQuestions();
     const total = effective.length;
-    const perStage = maxScorePerStage(assessment.typeOfInterview);
     const split = usesAiSplit(assessment.typeOfInterview);
     const part = (p) => (p && p.score != null ? `${p.score}/${p.maxScore}` : "");
 
     const header = [
-      "Candidate ID", "Name", "Email", "Mode", "Score", "Max score", "Score without AI", "Score with AI",
+      "Candidate ID", "Name", "Email", "Mode", "Score", "Max score", "Aptitude score", "Score without AI", "Score with AI",
       "Started at", "Submitted at", "Time taken", "Submission status", "Questions answered",
       "AI questions asked", "AI tokens used",
     ];
@@ -335,7 +347,8 @@ exports.downloadResultsCsv = async (req, res, next) => {
           a.candidate?.email ?? "",
           assessment.typeOfInterview,
           totalScore(a),
-          total * perStage,
+          maxScoreFor(effective),
+          split ? part(breakdown?.aptitude) : "n/a",
           split ? part(breakdown?.noAi) : "n/a",
           split ? part(breakdown?.ai) : "n/a",
           a.startedAt?.toISOString() ?? "",
@@ -381,7 +394,6 @@ exports.getAttemptDetail = async (req, res, next) => {
     const resumeUrl = apiUrl(req, `/api/assessments/${assessment._id}/results/${attempt._id}/resume`);
 
     const questions = assessment.effectiveQuestions();
-    const perStage = maxScorePerStage(assessment.typeOfInterview);
     const proctorEvents = (await ProctorEvent.find({ attempt: attempt._id, type: { $ne: "window_focus" } }).sort({ at: 1 }).limit(1000)).map((e) => ({
       type: e.type,
       at: e.at,
@@ -401,7 +413,7 @@ exports.getAttemptDetail = async (req, res, next) => {
         answered: attempt.answers.length,
         total: questions.length,
         score: totalScore(attempt),
-        maxScore: questions.length * perStage,
+        maxScore: maxScoreFor(questions),
         breakdown: splitBreakdown(attempt, questions, assessment.typeOfInterview),
         overallFeedback: attempt.overallFeedback ?? null,
         aiSteeringScore: attempt.aiSteeringScore ?? null,
@@ -419,7 +431,7 @@ exports.getAttemptDetail = async (req, res, next) => {
         const pickedIndex = isMultipleChoice && raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : null;
         return {
           aiAllowed: isAiAllowed(q, assessment.typeOfInterview),
-          section: usesAiSplit(assessment.typeOfInterview) ? sectionFor(i, noAiCount(questions)) : null,
+          section: usesAiSplit(assessment.typeOfInterview) ? sectionOf(questions, i) : null,
           aiUsed: attempt.aiUsedStages.includes(i),
           custom: q.custom === true,
           prompt: q.prompt,
@@ -430,7 +442,7 @@ exports.getAttemptDetail = async (req, res, next) => {
           correctIndex: isMultipleChoice ? (q.correctIndex ?? null) : null,
           pickedIndex,
           autoGraded: isMultipleChoice,
-          maxScore: perStage,
+          maxScore: isMultipleChoice ? 1 : 5,
           trapClaim: q.trapClaim ?? null,
           skipped: attempt.skippedStages.includes(i),
           answer:
