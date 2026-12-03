@@ -1,4 +1,5 @@
 const path = require("path");
+const { HttpError } = require("../middleware/errorHandler");
 
 const MAX_RESUME_BYTES = 5 * 1024 * 1024; // 5 MB, same limit the frontend shows
 
@@ -33,12 +34,12 @@ function safeFilename(originalName, ext) {
   return `${base || "resume"}.${ext}`;
 }
 
-// Takes multer's req.file. Returns { error } or the fields to store.
+// Takes multer's req.file. Returns the fields to store, or throws a 400.
 function validateResumeUpload(file) {
-  if (!file) return { error: "Choose a resume file to upload" };
-  if (file.size > MAX_RESUME_BYTES) return { error: "That file is larger than 5 MB" };
+  if (!file) throw new HttpError(400, "Choose a resume file to upload");
+  if (file.size > MAX_RESUME_BYTES) throw new HttpError(413, "That file is larger than 5 MB");
   const ext = detectResumeType(file.buffer, file.originalname);
-  if (!ext) return { error: "Upload a PDF, DOC or DOCX file" };
+  if (!ext) throw new HttpError(400, "Upload a PDF, DOC or DOCX file");
   return {
     filename: safeFilename(file.originalname, ext),
     mimeType: MIME[ext],

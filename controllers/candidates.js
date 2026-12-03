@@ -1,9 +1,10 @@
 const User = require("../models/user");
 const { validateResumeUpload, sendResume, apiUrl } = require("../services/resume");
+const { HttpError } = require("../middleware/errorHandler");
 
 const LIMITS = { name: 100, headline: 120, location: 100, about: 600, skill: 40, skills: 20, roles: 20, schools: 10 };
 
-class ValidationError extends Error {}
+const { ValidationError } = require("../services/messageInput");
 
 const isString = (v) => typeof v === "string";
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -101,78 +102,51 @@ const ownResumeUrl = (req) => apiUrl(req, "/api/candidates/me/resume");
 // ---------- controllers (candidate only) ----------
 
 // GET /api/candidates/me/profile
-exports.getProfile = async (req, res, next) => {
-  try {
-    // The profile is part of the user document, which requireAuth already loaded.
-    res.json({ profile: req.user.profileToPublic({ resumeUrl: ownResumeUrl(req) }) });
-  } catch (err) {
-    next(err);
-  }
+exports.getProfile = async (req, res) => {
+  // The profile is part of the user document, which requireAuth already loaded.
+  res.json({ profile: req.user.profileToPublic({ resumeUrl: ownResumeUrl(req) }) });
 };
 
 // PUT /api/candidates/me/profile  { fullName, headline, location, about, skills, experience, education, links }
 // Replaces the profile fields. The resume is managed separately and is never touched here.
-exports.updateProfile = async (req, res, next) => {
-  try {
-    let fields;
-    try {
-      fields = cleanProfile(req.body);
-    } catch (err) {
-      if (err instanceof ValidationError) return res.status(400).json({ error: err.message });
-      throw err;
-    }
+exports.updateProfile = async (req, res) => {
+  const fields = cleanProfile(req.body);
 
-    // The name is the account's name (one place, shown to recruiters everywhere); the rest is the profile.
-    // Dotted paths so the resume, which is managed separately, is never touched.
-    const { fullName, ...rest } = fields;
-    const $set = { name: fullName, "profile.updatedAt": new Date() };
-    for (const [key, value] of Object.entries(rest)) $set[`profile.${key}`] = value;
+  // The name is the account's name (one place, shown to recruiters everywhere); the rest is the profile.
+  // Dotted paths so the resume, which is managed separately, is never touched.
+  const { fullName, ...rest } = fields;
+  const $set = { name: fullName, "profile.updatedAt": new Date() };
+  for (const [key, value] of Object.entries(rest)) $set[`profile.${key}`] = value;
 
-    const user = await User.findByIdAndUpdate(req.user._id, { $set }, { returnDocument: "after", runValidators: true });
-    res.json({ profile: user.profileToPublic({ resumeUrl: ownResumeUrl(req) }) });
-  } catch (err) {
-    next(err);
-  }
+  const user = await User.findByIdAndUpdate(req.user._id, { $set }, { returnDocument: "after", runValidators: true });
+  res.json({ profile: user.profileToPublic({ resumeUrl: ownResumeUrl(req) }) });
 };
 
 // POST /api/candidates/me/resume   multipart/form-data, field "resume"
-exports.uploadResume = async (req, res, next) => {
-  try {
-    const checked = validateResumeUpload(req.file);
-    if (checked.error) return res.status(400).json({ error: checked.error });
+exports.uploadResume = async (req, res) => {
+  const checked = validateResumeUpload(req.file);
 
-    const uploadedAt = new Date();
-    const resume = { ...checked, uploadedAt };
+  const uploadedAt = new Date();
+  const resume = { ...checked, uploadedAt };
 
-    await User.updateOne({ _id: req.user._id }, { $set: { "profile.resume": resume, "profile.updatedAt": uploadedAt } });
+  await User.updateOne({ _id: req.user._id }, { $set: { "profile.resume": resume, "profile.updatedAt": uploadedAt } });
 
-    res.status(201).json({
-      resume: { name: resume.filename, url: ownResumeUrl(req), size: resume.size, uploadedAt },
-    });
-  } catch (err) {
-    next(err);
-  }
+  res.status(201).json({
+    resume: { name: resume.filename, url: ownResumeUrl(req), size: resume.size, uploadedAt },
+  });
 };
 
 // GET /api/candidates/me/resume
-exports.downloadResume = async (req, res, next) => {
-  try {
-    const user = await User.findById(req.user._id).select("+profile.resume.data");
-    if (!user?.profile?.resume?.data) return res.status(404).json({ error: "No resume uploaded" });
-    sendResume(res, user.profile.resume);
-  } catch (err) {
-    next(err);
-  }
+exports.downloadResume = async (req, res) => {
+  const user = await User.findById(req.user._id).select("+profile.resume.data");
+  if (!user?.profile?.resume?.data) throw new HttpError(404, "No resume uploaded");
+  sendResume(res, user.profile.resume);
 };
 
 // DELETE /api/candidates/me/resume
-exports.deleteResume = async (req, res, next) => {
-  try {
-    await User.updateOne({ _id: req.user._id }, { $unset: { "profile.resume": 1 }, $set: { "profile.updatedAt": new Date() } });
-    res.json({ message: "Resume removed" });
-  } catch (err) {
-    next(err);
-  }
+exports.deleteResume = async (req, res) => {
+  await User.updateOne({ _id: req.user._id }, { $unset: { "profile.resume": 1 }, $set: { "profile.updatedAt": new Date() } });
+  res.json({ message: "Resume removed" });
 };
 
 exports._internals = { cleanProfile, ValidationError };

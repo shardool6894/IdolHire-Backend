@@ -1,4 +1,3 @@
-const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const ProctorEvent = require("../models/proctorEvent");
 const SessionLog = require("../models/sessionLog");
@@ -35,6 +34,10 @@ function splitBreakdown(attempt, questions, typeOfInterview) {
   return { aptitude: part("aptitude"), noAi: part("no-ai"), ai: part("ai") };
 }
 
+// Hard ceilings so one huge assessment can't pull the whole collection into memory.
+const MAX_ATTEMPTS = 5000;
+const MAX_SESSION_LOGS = 20000;
+
 async function aggregateFlagCounts(attempts) {
   if (!attempts.length) return {};
   const rows = await ProctorEvent.aggregate([
@@ -48,7 +51,8 @@ async function loadSessionsByAttempt(attempts) {
   const ids = [...new Set(attempts.map((a) => String(a.candidate?._id ?? a.candidate)).filter(Boolean))];
   if (!ids.length) return {};
 
-  const logs = await SessionLog.find({ user: { $in: ids } }).sort({ loggedInAt: 1 }).lean();
+  const logs = await SessionLog.find({ user: { $in: ids } }).sort({ loggedInAt: -1 }).limit(MAX_SESSION_LOGS).lean();
+  logs.reverse(); // newest MAX_SESSION_LOGS, oldest first
   const byUser = {};
   for (const l of logs) (byUser[String(l.user)] ||= []).push(l);
 
@@ -72,6 +76,7 @@ async function loadStudentRows(assessment) {
   const attempts = await Attempt.find({ assessment: assessment._id })
     .select("candidate startedAt expiresAt submittedAt answers aiUsedStages")
     .populate("candidate", "name email session")
+    .limit(MAX_ATTEMPTS)
     .lean();
 
   const [flagCounts, sessions] = await Promise.all([
@@ -116,7 +121,8 @@ async function loadStudentRows(assessment) {
 async function getAssessmentResults(assessment) {
   const attempts = await Attempt.find({ assessment: assessment._id })
     .populate("candidate", "email name profile.headline profile.location profile.resume.filename")
-    .sort({ createdAt: -1 });
+    .sort({ createdAt: -1 })
+    .limit(MAX_ATTEMPTS);
 
   const flagCounts = await aggregateFlagCounts(attempts);
   const now = new Date();
@@ -259,7 +265,9 @@ async function getComparisonData(assessments, scope) {
   const attempts = await Attempt.find({
     assessment: { $in: assessments.map((a) => a._id) },
     "answers.0": { $exists: true },
-  }).lean();
+  })
+    .limit(MAX_ATTEMPTS * 5)
+    .lean();
 
   const items = attempts.map((attempt) => ({
     attempt,

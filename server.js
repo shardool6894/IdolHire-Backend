@@ -5,7 +5,8 @@ const mongoose = require("mongoose");
 const cors = require("cors");
 const helmet = require("helmet");
 const cookieParser = require("cookie-parser");
-const { errorHandler } = require("./middleware/errorHandler");
+const { errorHandler, HttpError } = require("./middleware/errorHandler");
+const { requireObjectBody } = require("./middleware/validate");
 
 const required = ["MONGODB_URI", "JWT_SECRET", "GOOGLE_CLIENT_ID", "CLIENT_ORIGIN"];
 const missing = required.filter((k) => !process.env[k]);
@@ -62,6 +63,7 @@ app.use((req, res, next) => {
   req.body ??= {};
   next();
 });
+app.use(requireObjectBody);
 app.use(cookieParser());
 
 // ---------- routes ----------
@@ -78,7 +80,7 @@ app.use("/api/candidates", candidateRoutes);
 app.use("/api/talent", talentRoutes);
 
 // ---------- 404 + error handling ----------
-app.use((req, res) => res.status(404).json({ error: "Not found" }));
+app.use((req, res, next) => next(new HttpError(404, "Not found")));
 app.use(errorHandler);
 
 // ---------- start ----------

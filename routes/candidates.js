@@ -1,5 +1,7 @@
 const express = require("express");
+const { validateIdParams } = require("../middleware/validate");
 const multer = require("multer");
+const { HttpError } = require("../middleware/errorHandler");
 const rateLimit = require("express-rate-limit");
 const {
   getProfile,
@@ -13,6 +15,7 @@ const { requireAuth, requireRole } = require("../middleware/auth");
 const { MAX_RESUME_BYTES } = require("../services/resume");
 
 const router = express.Router();
+validateIdParams(router, "recruiterId");
 
 // Files are held in memory (5 MB max) and checked in the controller before anything is stored.
 const upload = multer({
@@ -25,10 +28,10 @@ function receiveResume(req, res, next) {
   upload(req, res, (err) => {
     if (!err) return next();
     if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
-      return res.status(413).json({ error: "That file is larger than 5 MB" });
+      return next(new HttpError(413, "That file is larger than 5 MB"));
     }
     console.warn("Resume upload rejected:", err.message);
-    res.status(400).json({ error: "Upload one resume file in the \"resume\" field" });
+    next(new HttpError(400, "Upload one resume file in the \"resume\" field"));
   });
 }
 
@@ -38,7 +41,7 @@ const uploadLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => String(req.user._id),
-  message: { error: "Too many uploads, please try again later." },
+  handler: (req, res, next) => next(new HttpError(429, "Too many uploads, please try again later.")),
 });
 
 // Candidates can only reply to recruiters who wrote first, but cap it anyway.
@@ -48,7 +51,7 @@ const replyLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => String(req.user._id),
-  message: { error: "You're sending messages too quickly. Please try again later." },
+  handler: (req, res, next) => next(new HttpError(429, "You're sending messages too quickly. Please try again later.")),
 });
 
 router.use(requireAuth, requireRole("candidate"));

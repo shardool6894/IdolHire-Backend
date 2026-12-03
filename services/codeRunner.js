@@ -47,12 +47,14 @@ const LANGUAGE_NAMES = {
 
 // Judge0 status ids: 1 queued, 2 running, 3 accepted (ran fine), 5 time limit, 6 compile error,
 // 7-12 runtime errors, 13 internal error, 14 exec format error.
+const { HttpError } = require("../middleware/errorHandler");
+
 const STATUS = { ACCEPTED: 3, TIME_LIMIT: 5, COMPILE_ERROR: 6, INTERNAL_ERROR: 13 };
 
-class CodeRunnerError extends Error {
+class CodeRunnerError extends HttpError {
   constructor(message, status = 502) {
-    super(message);
-    this.status = status;
+    super(status, message);
+    this.name = "CodeRunnerError";
   }
 }
 

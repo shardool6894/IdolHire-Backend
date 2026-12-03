@@ -1,4 +1,5 @@
 const express = require("express");
+const { HttpError } = require("../middleware/errorHandler");
 const rateLimit = require("express-rate-limit");
 const { register, login, googleAuth, me, logout } = require("../controllers/auth");
 const { requireAuth } = require("../middleware/auth");
@@ -11,7 +12,7 @@ const authLimiter = rateLimit({
   limit: 30,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: "Too many attempts, please try again later." },
+  handler: (req, res, next) => next(new HttpError(429, "Too many attempts, please try again later.")),
 });
 
 router.post("/register", authLimiter, register);

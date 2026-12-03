@@ -24,10 +24,13 @@ function sendCsv(res, filename, header, rows) {
   res.send("\uFEFF" + lines.join("\r\n") + "\r\n");
 }
 
+const MAX_EXPORT_ATTEMPTS = 10000;
+
 async function sendResultsCsv(res, assessment) {
   const attempts = await Attempt.find({ assessment: assessment._id })
     .populate("candidate", "email name")
-    .sort({ createdAt: 1 });
+    .sort({ createdAt: 1 })
+    .limit(MAX_EXPORT_ATTEMPTS);
 
   const now = new Date();
   const effective = assessment.effectiveQuestions();
@@ -71,7 +74,8 @@ async function sendAttemptExportCsv(res, assessment, { buildRows, suffix, header
   const questions = assessment.effectiveQuestions();
   const attempts = await Attempt.find({ assessment: assessment._id })
     .populate("candidate", "name")
-    .sort({ createdAt: 1 });
+    .sort({ createdAt: 1 })
+    .limit(MAX_EXPORT_ATTEMPTS);
 
   const rows = attempts.flatMap((a) => buildRows(a, questions).map((r) => mapRow(a, r)));
   sendCsv(res, `${suffix}-${assessment.token ?? assessment._id}`, header, rows);

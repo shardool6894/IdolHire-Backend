@@ -1,7 +1,7 @@
 const Attempt = require("../models/attempt");
 const judgeLib = require("./codeJudge");
-const { CodeRunnerError } = require("./codeRunner");
 const { isCodingQuestion, MAX_CODING_CHARS } = require("../config/interviewTypes");
+const { HttpError } = require("../middleware/errorHandler");
 
 function formatCodingQuestion(question) {
   if (!isCodingQuestion(question)) return null;
@@ -19,12 +19,12 @@ function formatCodingQuestion(question) {
 
 function prepareCodingAnswer(question, language, code) {
   if (typeof language !== "string" || !question.coding.languages.includes(language)) {
-    return { ok: false, status: 400, error: "Unsupported language." };
+    throw new HttpError(400, "Unsupported language.");
   }
   if (code.length > MAX_CODING_CHARS) {
-    return { ok: false, status: 400, error: `Code can be at most ${MAX_CODING_CHARS} characters` };
+    throw new HttpError(400, `Code can be at most ${MAX_CODING_CHARS} characters`);
   }
-  return { ok: true, value: judgeLib.toFenced(language, code) };
+  return judgeLib.toFenced(language, code);
 }
 
 async function evaluateCodingStage(question, rawAnswer, stage) {
@@ -49,27 +49,20 @@ async function evaluateCodingStage(question, rawAnswer, stage) {
 
 async function runSampleTests({ attemptId, stage, question, language, code }) {
   if (!isCodingQuestion(question)) {
-    return { ok: false, status: 400, error: "This question has no test cases" };
+    throw new HttpError(400, "This question has no test cases");
   }
   if (typeof language !== "string" || !question.coding.languages.includes(language)) {
-    return { ok: false, status: 400, error: "Unsupported language." };
+    throw new HttpError(400, "Unsupported language.");
   }
   if (typeof code !== "string" || !code.trim()) {
-    return { ok: false, status: 400, error: "Write some code first." };
+    throw new HttpError(400, "Write some code first.");
   }
   if (code.length > MAX_CODING_CHARS) {
-    return { ok: false, status: 400, error: `Code can be at most ${MAX_CODING_CHARS} characters.` };
+    throw new HttpError(400, `Code can be at most ${MAX_CODING_CHARS} characters.`);
   }
 
-  let result;
-  try {
-    result = await judgeLib.judge({ language, code, coding: question.coding, scope: "samples" });
-  } catch (err) {
-    if (err instanceof CodeRunnerError) {
-      return { ok: false, status: err.status, error: err.message };
-    }
-    throw err;
-  }
+  // A CodeRunnerError is an HttpError, so the error handler answers it with the runner's own status.
+  const result = await judgeLib.judge({ language, code, coding: question.coding, scope: "samples" });
 
   // Best-effort log for the recruiter's coding export
   try {
@@ -87,7 +80,7 @@ async function runSampleTests({ attemptId, stage, question, language, code }) {
     console.error("Could not record test run:", err.message);
   }
 
-  return { ok: true, data: judgeLib.publicResult(result) };
+  return judgeLib.publicResult(result);
 }
 
 module.exports = {

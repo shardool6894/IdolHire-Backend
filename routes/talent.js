@@ -1,4 +1,6 @@
 const express = require("express");
+const { validateIdParams } = require("../middleware/validate");
+const { HttpError } = require("../middleware/errorHandler");
 const rateLimit = require("express-rate-limit");
 const {
   searchCandidates,
@@ -11,6 +13,7 @@ const {
 const { requireAuth, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
+validateIdParams(router, "candidateId");
 
 // Search fires (debounced) as the recruiter types, so this is generous.
 const searchLimiter = rateLimit({
@@ -19,7 +22,7 @@ const searchLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => String(req.user._id),
-  message: { error: "Searching too quickly. Wait a moment." },
+  handler: (req, res, next) => next(new HttpError(429, "Searching too quickly. Wait a moment.")),
 });
 
 // Messages land in a candidate's inbox, so cap how fast one recruiter can send.
@@ -29,7 +32,7 @@ const sendLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   keyGenerator: (req) => String(req.user._id),
-  message: { error: "You're sending messages too quickly. Please try again later." },
+  handler: (req, res, next) => next(new HttpError(429, "You're sending messages too quickly. Please try again later.")),
 });
 
 // Everything here is recruiter-only.

@@ -1,4 +1,5 @@
 const express = require("express");
+const { validateIdParams } = require("../middleware/validate");
 const {
   createAssessment,
   listAssessments,
@@ -10,6 +11,7 @@ const {
 const { requireAuth, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
+validateIdParams(router, "id", "attemptId");
 
 // Everything here is recruiter-only; each handler also checks the assessment belongs to them.
 router.use(requireAuth, requireRole("recruiter"));
