@@ -7,6 +7,10 @@ const { COOKIE_NAME, SESSION_IDLE_MS } = require("../middleware/auth");
 const { logEvent } = require("../services/proctor");
 const { HttpError } = require("../middleware/errorHandler");
 const { trackLogin, trackLogout } = require("../services/sessionLog");
+const { cookieOptions } = require("../config/security");
+const PasswordReset = require("../models/passwordReset");
+const throttle = require("../services/loginThrottle");
+const { sendMail } = require("../services/mailer");
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -21,14 +25,9 @@ const MAX_EMAIL = 254;
 // time whether or not the account is real (avoids leaking which emails exist).
 const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", SALT_ROUNDS);
 
-const isProd = process.env.NODE_ENV === "production";
-const cookieBase = {
-  httpOnly: true,
-  secure: isProd,
-  // "none" is needed when frontend and API are on different sites in production.
-  sameSite: isProd ? "none" : "lax",
-  path: "/",
-};
+// COOKIE_DOMAIN / COOKIE_SAMESITE come from env (see config/security.js).
+const cookieBase = cookieOptions();
+const RESET_MINUTES = 30;
 
 // ---------- helpers ----------
 
@@ -64,6 +63,9 @@ const startSession = trackLogin(async function startSession(req, res, user, stat
       await logEvent({ userId: user._id, type: "multiple_login_attempt", details: "Login refused: account already has an active session", req });
       throw new HttpError(409, "This account is already signed in on another device or browser. Only one active session is allowed.", "SESSION_ACTIVE");
     }
+  }
+  if (user.role === "recruiter") {
+    await User.updateOne({ _id: user._id }, { $push: { recruiterSessions: { $each: [{ id: sid, createdAt: new Date() }], $slice: -10 } } });
   }
   const token = jwt.sign({ sub: user.id, role: user.role, sid }, process.env.JWT_SECRET, {
     algorithm: "HS256",
@@ -113,20 +115,27 @@ exports.register = async (req, res) => {
   }
 
   const normalized = email.trim().toLowerCase();
-  if (await User.findOne({ email: normalized })) {
-    throw new HttpError(409, "An account with this email already exists");
+  // Hash first so a duplicate email costs the same time as a new one.
+  const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
+
+  // Never reveal that an email is taken. If the person typed the existing account's own password they
+  // simply get signed in; otherwise the response is a generic "check your email" with no session.
+  const generic = () => res.status(202).json({ user: null, message: "If this email can be registered, you can now sign in." });
+  const existing = await User.findOne({ email: normalized }).select("+passwordHash");
+  if (existing) {
+    if (existing.passwordHash && existing.role === role && (await bcrypt.compare(password, existing.passwordHash))) {
+      return startSession(req, res, existing);
+    }
+    return generic();
   }
 
-  const user = await createUnique(
-    {
-      name: cleanName,
-      email: normalized,
-      passwordHash: await bcrypt.hash(password, SALT_ROUNDS),
-      role,
-      authProvider: "local",
-    },
-    "An account with this email already exists"
-  );
+  let user;
+  try {
+    user = await User.create({ name: cleanName, email: normalized, passwordHash, role, authProvider: "local" });
+  } catch (err) {
+    if (err.code === 11000) return generic(); // lost a simultaneous-signup race
+    throw err;
+  }
 
   return startSession(req, res, user, 201);
 };
@@ -143,16 +152,21 @@ exports.login = async (req, res) => {
     throw new HttpError(401, "Invalid email or password");
   }
 
-  const user = await User.findOne({ email: email.trim().toLowerCase() }).select("+passwordHash");
+  const normalized = email.trim().toLowerCase();
+  if (await throttle.lockRemaining(normalized)) {
+    throw new HttpError(429, "Too many failed attempts. Please try again later.", "ACCOUNT_LOCKED");
+  }
+
+  const user = await User.findOne({ email: normalized }).select("+passwordHash");
   const passwordOk = await bcrypt.compare(password, user?.passwordHash || DUMMY_HASH);
 
-  if (user && !user.passwordHash) {
-    throw new HttpError(401, "This account uses Google sign-in.");
-  }
-  if (!user || !passwordOk) {
+  // Unknown email, Google-only account and wrong password all look the same.
+  if (!user || !user.passwordHash || !passwordOk) {
+    await throttle.recordFailure(normalized);
     throw new HttpError(401, "Invalid email or password");
   }
   if (user.role !== role) return wrongRole(res, user.role);
+  await throttle.clear(normalized);
 
   return startSession(req, res, user);
 };
@@ -209,6 +223,9 @@ exports.googleAuth = async (req, res) => {
     user.googleId = payload.sub;
     user.authProvider = "google";
     user.passwordHash = undefined;
+    // Revoke every token issued before linking (e.g. a pre-registrant's), recruiter and candidate alike.
+    user.recruiterSessions = [];
+    user.session = undefined;
     user.name = user.name || googleName(payload);
     user.avatar = user.avatar || payload.picture;
     await user.save();
@@ -224,10 +241,85 @@ exports.me = (req, res) => res.json({ user: req.user.toPublic() });
 exports.logout = trackLogout(async (req, res) => {
   try {
     const payload = jwt.verify(req.cookies?.[COOKIE_NAME] || "", process.env.JWT_SECRET, { algorithms: ["HS256"] });
-    if (payload.sid) await User.updateOne({ _id: payload.sub, "session.id": payload.sid }, { $unset: { session: "" } });
+    if (payload.sid) {
+      await User.updateOne({ _id: payload.sub, "session.id": payload.sid }, { $unset: { session: "" } });
+      await User.updateOne({ _id: payload.sub }, { $pull: { recruiterSessions: { id: payload.sid } } });
+    }
   } catch {
     /* not signed in: nothing to release */
   }
   res.clearCookie(COOKIE_NAME, cookieBase);
   res.json({ message: "Logged out" });
 });
+
+const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// POST /api/auth/forgot-password  { email }  -> always the same 200 answer.
+exports.forgotPassword = async (req, res) => {
+  const { email } = req.body;
+  const message = "If an account with that email exists, a reset link has been sent.";
+  if (!isString(email) || email.length > MAX_EMAIL || !EMAIL_RE.test(email.trim())) return res.json({ message });
+
+  const user = await User.findOne({ email: email.trim().toLowerCase() }).select("+passwordHash");
+  if (user?.passwordHash) {
+    const token = crypto.randomBytes(32).toString("hex");
+    await PasswordReset.deleteMany({ user: user._id }); // only the newest link works
+    await PasswordReset.create({
+      user: user._id,
+      tokenHash: crypto.createHash("sha256").update(token).digest("hex"),
+      expiresAt: new Date(Date.now() + RESET_MINUTES * 60 * 1000),
+    });
+    const base = (process.env.FRONTEND_URL || process.env.CLIENT_ORIGIN.split(",")[0]).trim().replace(/\/+$/, "");
+    // Not awaited: response time must not reveal whether the account exists.
+    const link = `${base}/reset-password?token=${token}`;
+    const first = esc((user.name || "").split(" ")[0] || "there");
+    sendMail({
+      to: user.email,
+      subject: "Reset your IdolHire password",
+      text: `Hi ${(user.name || "").split(" ")[0] || "there"},\n\nWe received a request to reset the password for your IdolHire account. Open this link to choose a new password (valid for ${RESET_MINUTES} minutes, one use only):\n\n${link}\n\nIf you didn't request this, you can ignore this email; your password won't change.\n\n- The IdolHire team`,
+      html: `<!doctype html><html><body style="margin:0;padding:24px;background:#f2ede0;font-family:Arial,Helvetica,sans-serif;color:#151510">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
+<table role="presentation" width="480" cellpadding="0" cellspacing="0" style="max-width:480px;background:#faf8f3;border:2px solid #151510">
+<tr><td style="padding:20px 28px;border-bottom:2px solid #151510;font-size:18px;font-weight:bold;letter-spacing:1px"><span style="display:inline-block;width:10px;height:10px;background:#a82d20;border:2px solid #151510;margin-right:8px"></span>IDOLHIRE</td></tr>
+<tr><td style="padding:28px">
+<p style="margin:0 0 14px;font-size:16px">Hi ${first},</p>
+<p style="margin:0 0 22px;font-size:15px;line-height:1.5">We received a request to reset the password for your IdolHire account. Click the button below to choose a new one.</p>
+<p style="margin:0 0 22px"><a href="${link}" style="display:inline-block;background:#a82d20;color:#ffffff;text-decoration:none;font-weight:bold;font-size:14px;letter-spacing:1px;padding:12px 24px;border:2px solid #151510">RESET PASSWORD</a></p>
+<p style="margin:0 0 6px;font-size:13px;color:#555">This link expires in ${RESET_MINUTES} minutes and can only be used once.</p>
+<p style="margin:0 0 18px;font-size:13px;color:#555">If you didn't request this, you can safely ignore this email; your password won't change.</p>
+<p style="margin:0;font-size:12px;color:#777;word-break:break-all">Button not working? Paste this link into your browser:<br>${link}</p>
+</td></tr></table></td></tr></table></body></html>`,
+    }).catch((err) => console.error(`Reset mail failed: ${err.message}`));
+  }
+  return res.json({ message });
+};
+
+// POST /api/auth/reset-password  { token, password }
+exports.resetPassword = async (req, res) => {
+  const { token, password } = req.body;
+  if (!isString(token) || !/^[a-f0-9]{64}$/.test(token)) throw new HttpError(400, "This reset link is invalid or has expired.");
+  if (!isString(password) || password.length < 8 || password.length > 72) {
+    throw new HttpError(400, "Password must be 8-72 characters");
+  }
+  // Atomic find-and-delete makes the token single-use.
+  const record = await PasswordReset.findOneAndDelete({
+    tokenHash: crypto.createHash("sha256").update(token).digest("hex"),
+    expiresAt: { $gt: new Date() },
+  });
+  if (!record) throw new HttpError(400, "This reset link is invalid or has expired.");
+
+  const user = await User.findByIdAndUpdate(
+    record.user,
+    {
+      $set: { passwordHash: await bcrypt.hash(password, SALT_ROUNDS), recruiterSessions: [] },
+      $unset: { session: "" }, // signs out every existing session, recruiter and candidate
+    },
+    { returnDocument: "after" }
+  );
+  if (user) {
+    await PasswordReset.deleteMany({ user: user._id });
+    await throttle.clear(user.email);
+  }
+  res.clearCookie(COOKIE_NAME, cookieBase);
+  return res.json({ message: "Password updated. Please sign in." });
+};

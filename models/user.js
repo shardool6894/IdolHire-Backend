@@ -75,6 +75,13 @@ const userSchema = new mongoose.Schema(
       lastSeenAt: { type: Date },
       loggedInAt: { type: Date },
     },
+    // Recruiters may be signed in on several devices: each live login has an id (embedded in its JWT).
+    // A token whose id isn't listed here is rejected, so logout / password change / Google linking
+    // revoke tokens immediately by removing entries. Capped at 10 (oldest dropped).
+    recruiterSessions: {
+      type: [{ _id: false, id: { type: String, required: true }, createdAt: { type: Date, default: Date.now } }],
+      default: [],
+    },
   },
   { timestamps: true }
 );

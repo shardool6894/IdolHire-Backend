@@ -31,6 +31,13 @@ async function requireAuth(req, res, next) {
       }
     }
 
+    // Recruiters: the token's session id must still be on the account (logout/reset/linking remove it).
+    if (user.role === "recruiter") {
+      if (!payload.sid || !user.recruiterSessions?.some((s) => s.id === payload.sid)) {
+        throw new HttpError(401, "This session is no longer active.", "SESSION_INVALID");
+      }
+    }
+
     req.user = user;
     req.sessionId = payload.sid;
     next();

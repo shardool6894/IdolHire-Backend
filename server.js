@@ -7,6 +7,8 @@ const helmet = require("helmet");
 const cookieParser = require("cookie-parser");
 const { errorHandler, HttpError } = require("./middleware/errorHandler");
 const { requireObjectBody } = require("./middleware/validate");
+const { originGuard } = require("./middleware/csrf");
+const { allowedOrigins: getAllowedOrigins, trustProxyHops } = require("./config/security");
 
 const required = ["MONGODB_URI", "JWT_SECRET", "GOOGLE_CLIENT_ID", "CLIENT_ORIGIN"];
 const missing = required.filter((k) => !process.env[k]);
@@ -31,15 +33,15 @@ const talentRoutes = require("./routes/talent");
 const PORT = process.env.PORT || 8000;
 const isProd = process.env.NODE_ENV === "production";
 // Browsers send origins without a trailing slash, so strip it from the env value.
-const allowedOrigins = process.env.CLIENT_ORIGIN.split(",")
-  .map((s) => s.trim().replace(/\/+$/, ""))
-  .filter(Boolean);
+const allowedOrigins = getAllowedOrigins();
 
 const app = express();
 
 // Behind a proxy/load balancer (Render, Railway, Nginx...) so rate limiting and
 // secure cookies see the real client IP / protocol.
-if (isProd) app.set("trust proxy", 1);
+// TRUST_PROXY_HOPS = number of proxies in front of the API (1 Render/Railway, 2 Cloudflare + host).
+const hops = trustProxyHops();
+if (hops > 0) app.set("trust proxy", hops);
 
 // ---------- middleware ----------
 app.use(helmet());
@@ -56,6 +58,8 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
+// CSRF: state-changing requests must come from one of our frontends (Origin/Referer check).
+app.use(originGuard);
 // 4000 characters of non-ASCII text can be ~12 KB once encoded, so 10kb was too tight for answers.
 app.use(express.json({ limit: "32kb" }));
 // Express 5 leaves req.body undefined when a request has no JSON body; handlers destructure it.

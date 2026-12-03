@@ -4,18 +4,20 @@ const { HttpError } = require("../middleware/errorHandler");
 const rateLimit = require("express-rate-limit");
 const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runSampleTests, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
 const { requireAuth, requireRole } = require("../middleware/auth");
+const { userKey } = require("../middleware/rateLimitKeys");
 
 const router = express.Router();
 validateIdParams(router, "id");
 
-// Tokens are short, so slow down anyone trying to guess them.
-const joinLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  handler: (req, res, next) => next(new HttpError(429, "Too many attempts, please try again later.")),
-});
+// Exam halls put many candidates behind one IP, so these are keyed per signed-in candidate (requireAuth
+// runs first) with a generous per-IP ceiling on top. Preview is read-only and cheap; only FAILED joins
+// (bad/guessed tokens) count toward the join limit.
+const num = (name, fallback) => Number(process.env[name]) || fallback;
+const tooMany = (req, res, next) => next(new HttpError(429, "Too many attempts, please try again later."));
+const base = { windowMs: 15 * 60 * 1000, standardHeaders: true, legacyHeaders: false, handler: tooMany };
+const previewLimiter = rateLimit({ ...base, limit: 120, keyGenerator: userKey });
+const joinLimiter = rateLimit({ ...base, limit: 30, keyGenerator: userKey, skipSuccessfulRequests: true });
+const joinIpLimiter = rateLimit({ ...base, limit: num("JOIN_IP_LIMIT", 1500), skipSuccessfulRequests: true });
 
 // Every Helper question is a paid AI call, so cap them per candidate (on top of the per-stage cap).
 const helperLimiter = rateLimit({
@@ -47,8 +49,8 @@ const proctorLimiter = rateLimit({
 
 router.use(requireAuth, requireRole("candidate"));
 
-router.post("/preview", joinLimiter, previewAssessment);
-router.post("/join", joinLimiter, joinAssessment);
+router.post("/preview", previewLimiter, previewAssessment);
+router.post("/join", joinIpLimiter, joinLimiter, joinAssessment);
 router.post("/:id/helper", helperLimiter, askHelperHint);
 router.post("/:id/lock", lockHelper);
 router.post("/:id/answers", saveAnswer);

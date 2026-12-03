@@ -12,7 +12,7 @@ Module._load = function (req, ...a) {
       index() { return this; }
     }
     Schema.Types = { ObjectId: "ObjectId" };
-    return { Schema, models: {}, model: (name, schema) => ({ schema, findOne: async () => null, findOneAndUpdate: async () => ({}), create: async (d) => (created.push(d), { id: "u1", role: d.role, toPublic: () => ({ name: d.name }) }) }) };
+    return { Schema, models: {}, model: (name, schema) => ({ schema, findOne: () => Object.assign(Promise.resolve(null), { select: async () => null }), findOneAndUpdate: async () => ({}), create: async (d) => (created.push(d), { id: "u1", role: d.role, toPublic: () => ({ name: d.name }) }) }) };
   }
   if (req === "dotenv") return { config() {} };
   if (req === "bcryptjs") return { hashSync: () => "h", hash: async () => "h", compare: async () => false };
@@ -36,12 +36,9 @@ const run = async (body) => {
 const good = { email: "a@b.co", password: "password1", role: "candidate" };
 
 test("registration requires a name", async () => {
-  for (const name of [undefined, "", "   ", 42, { $gt: "" }]) {
-    const r = await run({ ...good, name });
-    assert.strictEqual(r.status, 400, JSON.stringify(name));
-    assert.match(r.body.error, /name/i);
-  }
-  assert.strictEqual((await run({ ...good, name: "x".repeat(101) })).status, 400);
+  const rejects400 = (name, re) => assert.rejects(run({ ...good, name }), (e) => e.status === 400 && re.test(e.message));
+  for (const name of [undefined, "", "   ", 42, { $gt: "" }]) await rejects400(name, /name/i);
+  await rejects400("x".repeat(101), /name/i);
 });
 
 test("registration stores the cleaned name", async () => {

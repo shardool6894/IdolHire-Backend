@@ -2,9 +2,9 @@
 // requireAuth + requireRole("recruiter") (see routes/talent.js).
 //
 // Who a recruiter may look up is controlled by TALENT_SEARCH_SCOPE:
-//   all   (default) any candidate account on the platform
-//   mine  only candidates who attempted one of this recruiter's assessments (the rule profiles
-//         followed before search existed)
+//   mine  (default) only candidates who attempted one of this recruiter's assessments
+//   all   any candidate account on the platform (must be set explicitly)
+const { HttpError } = require("../middleware/errorHandler");
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const Message = require("../models/message");
@@ -19,7 +19,8 @@ const MAX_POOL = 5000; // candidate names scanned per search
 const MAX_RESULTS = 10;
 const MAX_CONVERSATIONS = 20;
 
-const scopeIsMine = () => process.env.TALENT_SEARCH_SCOPE === "mine";
+// Anything other than an explicit "all" (including typos) stays restricted.
+const scopeIsMine = () => (process.env.TALENT_SEARCH_SCOPE || "mine").trim().toLowerCase() !== "all";
 
 const MAX_ASSESSMENTS = 1000;
 const ownAssessmentIds = async (recruiterId) =>
@@ -125,4 +126,4 @@ exports.sendMessage = async (req, res) => {
   res.status(201).json({ message: publicMessage(message) });
 };
 
-exports._internals = { findCandidate };
+exports._internals = { findCandidate, scopeIsMine };
