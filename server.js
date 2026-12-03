@@ -5,6 +5,7 @@ const mongoose = require("mongoose");
 const cors = require("cors");
 const helmet = require("helmet");
 const cookieParser = require("cookie-parser");
+const { errorHandler } = require("./middleware/errorHandler");
 
 const required = ["MONGODB_URI", "JWT_SECRET", "GOOGLE_CLIENT_ID", "CLIENT_ORIGIN"];
 const missing = required.filter((k) => !process.env[k]);
@@ -75,23 +76,14 @@ app.use("/api/attempts", attemptRoutes);
 app.use("/api/sandbox", sandboxRoutes);
 app.use("/api/candidates", candidateRoutes);
 app.use("/api/talent", talentRoutes);
+
 // ---------- 404 + error handling ----------
 app.use((req, res) => res.status(404).json({ error: "Not found" }));
-
-// eslint-disable-next-line no-unused-vars
-app.use((err, req, res, next) => {
-  if (err.type === "entity.parse.failed") {
-    return res.status(400).json({ error: "Invalid JSON body" });
-  }
-  if (err.type === "entity.too.large") {
-    return res.status(413).json({ error: "That request is too large" });
-  }
-  console.error(err);
-  res.status(500).json({ error: isProd ? "Something went wrong" : err.message });
-});
+app.use(errorHandler);
 
 // ---------- start ----------
 let server;
+let shuttingDown = false;
 
 async function start() {
   try {
@@ -105,11 +97,14 @@ async function start() {
 }
 
 async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`${signal} received, shutting down...`);
   if (server) await new Promise((resolve) => server.close(resolve));
   await mongoose.connection.close();
   process.exit(0);
 }
+
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 process.on("unhandledRejection", (reason) => console.error("Unhandled rejection:", reason));

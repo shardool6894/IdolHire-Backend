@@ -1,0 +1,307 @@
+const Assessment = require("../models/assessment");
+const Attempt = require("../models/attempt");
+const ProctorEvent = require("../models/proctorEvent");
+const SessionLog = require("../models/sessionLog");
+const { SESSION_IDLE_MS } = require("../middleware/auth");
+const { compare } = require("./comparison");
+const { maxScoreFor, sectionOf, usesAiSplit, isAiAllowed } = require("../config/interviewTypes");
+
+const MONITOR_STATUSES = ["attempting", "disconnected", "submitted", "time_up"];
+const MONITOR_PAGE = 50;
+
+const totalScore = (attempt) =>
+  attempt.evaluations.length ? attempt.evaluations.reduce((sum, e) => sum + e.score, 0) : null;
+
+function attemptStatus(attempt, now = new Date()) {
+  if (attempt.submittedAt) return "complete";
+  return now > attempt.expiresAt ? "expired" : "in_progress";
+}
+
+function splitBreakdown(attempt, questions, typeOfInterview) {
+  if (!usesAiSplit(typeOfInterview)) return null;
+
+  const part = (section) => {
+    const idx = questions.map((_, i) => i).filter((i) => sectionOf(questions, i) === section);
+    const evals = attempt.evaluations.filter((e) => idx.includes(e.stage));
+    return {
+      total: idx.length,
+      answered: idx.filter((i) => i < attempt.answers.length).length,
+      score: evals.length ? evals.reduce((s, e) => s + e.score, 0) : null,
+      maxScore: maxScoreFor(idx.map((i) => questions[i])),
+      aiQuestionsUsed: idx.filter((i) => attempt.aiUsedStages.includes(i)).length,
+    };
+  };
+
+  return { aptitude: part("aptitude"), noAi: part("no-ai"), ai: part("ai") };
+}
+
+async function aggregateFlagCounts(attempts) {
+  if (!attempts.length) return {};
+  const rows = await ProctorEvent.aggregate([
+    { $match: { attempt: { $in: attempts.map((a) => a._id) }, type: { $ne: "window_focus" } } },
+    { $group: { _id: "$attempt", n: { $sum: 1 } } },
+  ]);
+  return Object.fromEntries(rows.map((r) => [String(r._id), r.n]));
+}
+
+async function loadSessionsByAttempt(attempts) {
+  const ids = [...new Set(attempts.map((a) => String(a.candidate?._id ?? a.candidate)).filter(Boolean))];
+  if (!ids.length) return {};
+
+  const logs = await SessionLog.find({ user: { $in: ids } }).sort({ loggedInAt: 1 }).lean();
+  const byUser = {};
+  for (const l of logs) (byUser[String(l.user)] ||= []).push(l);
+
+  return Object.fromEntries(
+    attempts.map((a) => {
+      const end = new Date(a.submittedAt ?? a.expiresAt).getTime();
+      const start = new Date(a.startedAt).getTime();
+      const mine = (byUser[String(a.candidate?._id ?? a.candidate)] ?? []).filter(
+        (l) => new Date(l.loggedInAt).getTime() <= end && (!l.loggedOutAt || new Date(l.loggedOutAt).getTime() >= start)
+      );
+      return [
+        String(a._id),
+        mine.map((l) => ({ loggedInAt: l.loggedInAt, loggedOutAt: l.loggedOutAt ?? null, endedBy: l.endedBy ?? null })),
+      ];
+    })
+  );
+}
+
+async function loadStudentRows(assessment) {
+  const total = assessment.effectiveQuestions().length;
+  const attempts = await Attempt.find({ assessment: assessment._id })
+    .select("candidate startedAt expiresAt submittedAt answers aiUsedStages")
+    .populate("candidate", "name email session")
+    .lean();
+
+  const [flagCounts, sessions] = await Promise.all([
+    aggregateFlagCounts(attempts),
+    loadSessionsByAttempt(attempts),
+  ]);
+
+  const now = Date.now();
+  return attempts.map((a) => {
+    const logs = sessions[String(a._id)] ?? [];
+    const lastSeen = a.candidate?.session?.lastSeenAt ? new Date(a.candidate.session.lastSeenAt).getTime() : 0;
+    const online = now - lastSeen < SESSION_IDLE_MS;
+    const status = a.submittedAt
+      ? "submitted"
+      : now > new Date(a.expiresAt).getTime()
+      ? "time_up"
+      : online
+      ? "attempting"
+      : "disconnected";
+
+    return {
+      attemptId: String(a._id),
+      candidateId: String(a.candidate?._id ?? ""),
+      name: a.candidate?.name ?? "(deleted user)",
+      email: a.candidate?.email ?? "",
+      loggedInAt: logs[0]?.loggedInAt ?? a.candidate?.session?.loggedInAt ?? null,
+      loggedOutAt: logs.length ? (logs.at(-1).loggedOutAt ?? null) : null,
+      sessions: logs,
+      lastSeenAt: lastSeen ? new Date(lastSeen) : null,
+      startedAt: a.startedAt,
+      submittedAt: a.submittedAt ?? null,
+      status,
+      online,
+      answered: a.answers.length,
+      total,
+      aiQuestionsUsed: a.aiUsedStages.length,
+      flags: flagCounts[String(a._id)] ?? 0,
+    };
+  });
+}
+
+async function getAssessmentResults(assessment) {
+  const attempts = await Attempt.find({ assessment: assessment._id })
+    .populate("candidate", "email name profile.headline profile.location profile.resume.filename")
+    .sort({ createdAt: -1 });
+
+  const flagCounts = await aggregateFlagCounts(attempts);
+  const now = new Date();
+  const effective = assessment.effectiveQuestions();
+  const total = effective.length;
+
+  return {
+    assessment: assessment.toPublic(),
+    results: attempts.map((a) => ({
+      id: a._id,
+      email: a.candidate?.email ?? "(deleted user)",
+      name: a.candidate?.name,
+      headline: a.candidate?.profile?.headline || null,
+      location: a.candidate?.profile?.location || null,
+      hasResume: !!a.candidate?.profile?.resume?.filename,
+      status: attemptStatus(a, now),
+      answered: a.answers.length,
+      total,
+      score: totalScore(a),
+      maxScore: maxScoreFor(effective),
+      breakdown: splitBreakdown(a, effective, assessment.typeOfInterview),
+      startedAt: a.startedAt,
+      submittedAt: a.submittedAt,
+      flagCount: flagCounts[String(a._id)] ?? 0,
+    })),
+  };
+}
+
+async function getAttemptDetail(assessment, attemptId, resumeUrl) {
+  const attempt = await Attempt.findOne({ _id: attemptId, assessment: assessment._id }).populate(
+    "candidate",
+    "email name profile"
+  );
+  if (!attempt) return null;
+
+  const [rawEvents, sessionsByAttempt] = await Promise.all([
+    ProctorEvent.find({ attempt: attempt._id, type: { $ne: "window_focus" } }).sort({ at: 1 }).limit(1000),
+    loadSessionsByAttempt([attempt]),
+  ]);
+
+  const proctorEvents = rawEvents.map((e) => ({
+    type: e.type,
+    at: e.at,
+    userId: String(e.user),
+    details: e.details || null,
+    meta: e.meta?.pastedLength != null ? e.meta : null,
+  }));
+
+  const candidate = attempt.candidate;
+  const questions = assessment.effectiveQuestions();
+
+  return {
+    proctorEvents,
+    sessions: sessionsByAttempt[String(attempt._id)] ?? [],
+    profile: candidate?.profile ? candidate.profileToPublic({ resumeUrl }) : null,
+    attempt: {
+      id: attempt._id,
+      email: candidate?.email ?? "(deleted user)",
+      name: candidate?.name,
+      status: attemptStatus(attempt),
+      answered: attempt.answers.length,
+      total: questions.length,
+      score: totalScore(attempt),
+      maxScore: maxScoreFor(questions),
+      breakdown: splitBreakdown(attempt, questions, assessment.typeOfInterview),
+      overallFeedback: attempt.overallFeedback ?? null,
+      aiSteeringScore: attempt.aiSteeringScore ?? null,
+      aiSteeringRationale: attempt.aiSteeringRationale ?? null,
+      startedAt: attempt.startedAt,
+      submittedAt: attempt.submittedAt,
+    },
+    responses: questions.map((q, i) => {
+      const evaluation = attempt.evaluations.find((e) => e.stage === i);
+      const isMcq = Array.isArray(q.options) && q.options.length > 0;
+      const raw = attempt.answers[i];
+      const pickedIndex = isMcq && raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : null;
+
+      return {
+        aiAllowed: isAiAllowed(q, assessment.typeOfInterview),
+        section: usesAiSplit(assessment.typeOfInterview) ? sectionOf(questions, i) : null,
+        aiUsed: attempt.aiUsedStages.includes(i),
+        custom: q.custom === true,
+        prompt: q.prompt,
+        guidance: q.guidance ?? null,
+        axis: q.axis ?? null,
+        options: q.options ?? null,
+        correctIndex: isMcq ? (q.correctIndex ?? null) : null,
+        pickedIndex,
+        autoGraded: isMcq,
+        maxScore: isMcq ? 1 : 5,
+        trapClaim: q.trapClaim ?? null,
+        skipped: attempt.skippedStages.includes(i),
+        coding: q.coding
+          ? {
+              hiddenCount: q.coding.testCases.filter((t) => !t.sample).length,
+              sampleCount: q.coding.testCases.filter((t) => t.sample).length,
+              result: attempt.testResults.find((r) => r.stage === i) ?? null,
+            }
+          : null,
+        answer: attempt.skippedStages.includes(i)
+          ? null
+          : isMcq && pickedIndex !== null
+          ? `${String.fromCharCode(65 + pickedIndex)}. ${q.options[pickedIndex] ?? ""}`
+          : (raw ?? null),
+        score: evaluation?.score ?? null,
+        rationale: evaluation?.rationale ?? null,
+        helper: attempt.helperMessages
+          .filter((m) => m.stage === i)
+          .map((m) => ({ role: m.role, content: m.content })),
+      };
+    }),
+  };
+}
+
+async function getDashboardData(assessment) {
+  const rows = await loadStudentRows(assessment);
+  const count = (status) => rows.filter((r) => r.status === status).length;
+
+  return {
+    assessment: assessment.toPublic(),
+    counts: {
+      registered: null,
+      notStarted: null,
+      joined: rows.length,
+      online: rows.filter((r) => r.online).length,
+      attempting: count("attempting"),
+      disconnected: count("disconnected"),
+      submitted: count("submitted"),
+      timeUp: count("time_up"),
+      aiUsers: rows.filter((r) => r.aiQuestionsUsed > 0).length,
+      flaggedStudents: rows.filter((r) => r.flags > 0).length,
+      totalFlags: rows.reduce((s, r) => s + r.flags, 0),
+    },
+    generatedAt: new Date(),
+  };
+}
+
+async function getComparisonData(assessments, scope) {
+  const questionsById = new Map(assessments.map((a) => [String(a._id), a.effectiveQuestions()]));
+  const attempts = await Attempt.find({
+    assessment: { $in: assessments.map((a) => a._id) },
+    "answers.0": { $exists: true },
+  }).lean();
+
+  const items = attempts.map((attempt) => ({
+    attempt,
+    questions: questionsById.get(String(attempt.assessment)),
+  }));
+
+  return {
+    scope,
+    assessments: assessments.length,
+    ...compare(items),
+    generatedAt: new Date(),
+  };
+}
+
+async function listPaginatedStudents(assessment, query) {
+  const q = typeof query.q === "string" ? query.q.trim().toLowerCase().slice(0, 100) : "";
+  const status = MONITOR_STATUSES.includes(query.status) ? query.status : null;
+  const flaggedOnly = query.flagged === "1";
+  const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
+
+  let rows = await loadStudentRows(assessment);
+  if (q) rows = rows.filter((r) => [r.name, r.email, r.candidateId].some((v) => v.toLowerCase().includes(q)));
+  if (status) rows = rows.filter((r) => r.status === status);
+  if (flaggedOnly) rows = rows.filter((r) => r.flags > 0);
+  rows.sort((a, b) => b.flags - a.flags || new Date(b.startedAt) - new Date(a.startedAt));
+
+  const pages = Math.max(1, Math.ceil(rows.length / MONITOR_PAGE));
+  return {
+    students: rows.slice((page - 1) * MONITOR_PAGE, page * MONITOR_PAGE),
+    total: rows.length,
+    page,
+    pages,
+  };
+}
+
+module.exports = {
+  totalScore,
+  attemptStatus,
+  splitBreakdown,
+  getAssessmentResults,
+  getAttemptDetail,
+  getDashboardData,
+  getComparisonData,
+  listPaginatedStudents,
+};

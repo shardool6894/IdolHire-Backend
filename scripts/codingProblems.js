@@ -997,19 +997,7 @@ const codingSequences = (dsaSourceMaterial) => [
           "Just sort the whole array and count runs. Sorting is O(n log n), which is the best you can do here, so a heap or buckets would not help.",
       }),
     ],
-  },
-  {
-    name: "SDE: Machine Coding (Test Cases)",
-    domain: "SDE",
-    track: "development",
-    sourceMaterial: [
-      "A cache keeps a limited number of items close at hand. An eviction policy decides which item to drop when it is full. Least recently used (LRU) drops the item that has gone the longest without being read or written.",
-      "A hash map finds a key in O(1) on average. A doubly linked list lets you remove a node and move it to the front in O(1) when you hold a reference to the node. Many languages also ship an insertion-ordered map.",
-      "A rate limiter decides whether a request may proceed. A fixed window counts requests per calendar window. A sliding window looks back a fixed duration from each request. A token bucket refills at a steady rate. They trade accuracy, memory and burst behaviour differently.",
-      "A queue (deque) gives O(1) insertion at the back and removal from the front. Keeping one per key keeps state independent between keys.",
-    ].join("\n\n"),
-    questions: [toQuestion(lruCache, { aiAllowed: false }), toQuestion(rateLimiter, { aiAllowed: true })],
-  },
+  }
 ];
 
 module.exports = { codingSequences };
