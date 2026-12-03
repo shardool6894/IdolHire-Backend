@@ -30,6 +30,10 @@ const proctorEventSchema = new mongoose.Schema(
   { timestamps: false }
 );
 
+// Flag counts ($match attempt + type != window_focus, $group by attempt) are answered from this index alone
+// without reading the (fat, pastedText-carrying) documents. window_focus events are by far the most numerous.
+proctorEventSchema.index({ attempt: 1, type: 1 });
+
 const Model = mongoose.models.ProctorEvent || mongoose.model("ProctorEvent", proctorEventSchema);
 Model.TYPES = TYPES;
 module.exports = Model;

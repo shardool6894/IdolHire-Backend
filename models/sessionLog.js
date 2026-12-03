@@ -14,4 +14,7 @@ const sessionLogSchema = new mongoose.Schema(
   { timestamps: false }
 );
 
+// Dashboard loads logs for many users newest-first; this serves the filter and the sort from the index.
+sessionLogSchema.index({ user: 1, loggedInAt: -1 });
+
 module.exports = mongoose.models.SessionLog || mongoose.model("SessionLog", sessionLogSchema);

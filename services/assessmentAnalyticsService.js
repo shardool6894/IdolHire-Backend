@@ -102,9 +102,16 @@ async function computeStudentRows(assessment) {
     .limit(MAX_ATTEMPTS)
     .lean();
 
+  const tq = Date.now();
+  const timed = async (label, p) => {
+    const r = await p;
+    if (process.env.DEBUG_DASHBOARD === "1") console.log(`[dash]   ${label}: ${Date.now() - tq} ms`);
+    return r;
+  };
+  if (process.env.DEBUG_DASHBOARD === "1") console.log(`[dash]   attempts (${attempts.length}) loaded`);
   const [flagCounts, sessions] = await Promise.all([
-    aggregateFlagCounts(attempts),
-    loadSessionsByAttempt(attempts),
+    timed("flag counts", aggregateFlagCounts(attempts)),
+    timed("session logs", loadSessionsByAttempt(attempts)),
   ]);
 
   const now = Date.now();
