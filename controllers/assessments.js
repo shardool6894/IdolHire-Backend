@@ -14,6 +14,9 @@ const { parsePaging } = require("../middleware/validate");
 
 const MAX_COMPARED_ASSESSMENTS = 100;
 
+// Temporary diagnostics: start the API with DEBUG_DASHBOARD=1 to log where live-dashboard requests spend their time.
+const DEBUG = process.env.DEBUG_DASHBOARD === "1";
+
 async function findOwned(req) {
   if (!OBJECT_ID_RE.test(req.params.id)) return null;
   return Assessment.findOne({ _id: req.params.id, recruiter: req.user._id }).populate(
@@ -118,9 +121,13 @@ exports.getCandidateResume = async (req, res, next) => {
 // ---------- live dashboard & comparisons ----------
 
 exports.getDashboard = async (req, res, next) => {
+  const t0 = Date.now();
   const assessment = await findOwned(req);
   if (!assessment) throw new HttpError(404, "Assessment not found");
-  res.json(await analyticsService.getDashboardData(assessment));
+  const t1 = Date.now();
+  const data = await analyticsService.getDashboardData(assessment);
+  if (DEBUG) console.log(`[dash] dashboard: assessment lookup ${t1 - t0} ms, data ${Date.now() - t1} ms`);
+  res.json(data);
 };
 
 exports.getComparison = async (req, res, next) => {
@@ -148,9 +155,13 @@ exports.getComparison = async (req, res, next) => {
 };
 
 exports.listStudents = async (req, res, next) => {
+  const t0 = Date.now();
   const assessment = await findOwned(req);
   if (!assessment) throw new HttpError(404, "Assessment not found");
-  res.json(await analyticsService.listPaginatedStudents(assessment, req.query));
+  const t1 = Date.now();
+  const data = await analyticsService.listPaginatedStudents(assessment, req.query);
+  if (DEBUG) console.log(`[dash] students:  assessment lookup ${t1 - t0} ms, data ${Date.now() - t1} ms`);
+  res.json(data);
 };
 
 exports._csv = { csvCell: csvService.csvCell };

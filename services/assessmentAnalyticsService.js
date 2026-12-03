@@ -71,7 +71,30 @@ async function loadSessionsByAttempt(attempts) {
   );
 }
 
-async function loadStudentRows(assessment) {
+// The dashboard polls /dashboard and /students together every few seconds, and both need the same rows.
+// Sharing one result for a few seconds (and one in-flight promise) avoids doing the whole load twice per poll.
+// Keep this well under the 2-minute "online" window so the live view still feels live.
+const ROWS_TTL_MS = 5000;
+const rowsCache = new Map(); // assessmentId -> { at, promise }
+
+function loadStudentRows(assessment) {
+  const key = String(assessment._id);
+  const hit = rowsCache.get(key);
+  if (hit && Date.now() - hit.at < ROWS_TTL_MS) return hit.promise;
+
+  const entry = { at: Date.now(), promise: computeStudentRows(assessment) };
+  rowsCache.set(key, entry);
+  const drop = () => {
+    if (rowsCache.get(key) === entry) rowsCache.delete(key); // a newer entry for this key stays
+  };
+  // Never cache a failure: drop it so the next request retries.
+  entry.promise.catch(drop);
+  // Free the rows once they're stale. unref() so this timer never keeps the process alive on shutdown.
+  setTimeout(drop, ROWS_TTL_MS).unref();
+  return entry.promise;
+}
+
+async function computeStudentRows(assessment) {
   const total = assessment.effectiveQuestions().length;
   const attempts = await Attempt.find({ assessment: assessment._id })
     .select("candidate startedAt expiresAt submittedAt answers aiUsedStages")
@@ -288,7 +311,7 @@ async function listPaginatedStudents(assessment, query) {
   const flaggedOnly = query.flagged === "1";
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
 
-  let rows = await loadStudentRows(assessment);
+  let rows = [...(await loadStudentRows(assessment))]; // copy: rows.sort() below must not reorder the cached array
   if (q) rows = rows.filter((r) => [r.name, r.email, r.candidateId].some((v) => v.toLowerCase().includes(q)));
   if (status) rows = rows.filter((r) => r.status === status);
   if (flaggedOnly) rows = rows.filter((r) => r.flags > 0);
@@ -312,4 +335,5 @@ module.exports = {
   getDashboardData,
   getComparisonData,
   listPaginatedStudents,
+  _cacheSize: () => rowsCache.size, // for tests
 };

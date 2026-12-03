@@ -13,6 +13,15 @@ const { requireAuth, requireRole } = require("../middleware/auth");
 const router = express.Router();
 validateIdParams(router, "id", "attemptId");
 
+// Temporary diagnostics (DEBUG_DASHBOARD=1): total time per request, including the login check that runs before the handler.
+if (process.env.DEBUG_DASHBOARD === "1") {
+  router.use((req, res, next) => {
+    const t = Date.now();
+    res.on("finish", () => console.log(`[dash] ${req.method} ${req.path.replace(/^\/[a-f0-9]{24}/i, "/:id")} TOTAL ${Date.now() - t} ms (HTTP ${res.statusCode})`));
+    next();
+  });
+}
+
 // Everything here is recruiter-only; each handler also checks the assessment belongs to them.
 router.use(requireAuth, requireRole("recruiter"));
 
