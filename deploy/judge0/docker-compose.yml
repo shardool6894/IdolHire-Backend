@@ -1,0 +1,52 @@
+# Self-hosted Judge0: the separate execution service for IdolHire.
+# Run this on its OWN machine (not the API host, not the database host). Judge0 needs privileged containers
+# to build its sandbox, so anything running next to it should be assumed reachable by a sandbox escape.
+#
+#   cp judge0.conf.example judge0.conf   # then set the three secrets inside
+#   docker compose up -d
+#
+# Only the API server's address may reach port 2358: keep it bound to a private interface / security group.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: 100M
+
+services:
+  server:
+    image: judge0/judge0:1.13.1
+    volumes:
+      - ./judge0.conf:/judge0.conf:ro
+    ports:
+      - "2358:2358" # restrict at the firewall / security group to the IdolHire API host only
+    privileged: true
+    logging: *default-logging
+    restart: always
+    depends_on: [db, redis]
+
+  workers:
+    image: judge0/judge0:1.13.1
+    command: ["./scripts/workers"]
+    volumes:
+      - ./judge0.conf:/judge0.conf:ro
+    privileged: true
+    logging: *default-logging
+    restart: always
+    depends_on: [db, redis]
+
+  db:
+    image: postgres:16.2
+    env_file: judge0.conf
+    volumes:
+      - judge0-data:/var/lib/postgresql/data/
+    logging: *default-logging
+    restart: always
+
+  redis:
+    image: redis:7.2.4
+    command: ["bash", "-c", 'docker-entrypoint.sh --appendonly no --requirepass "$$REDIS_PASSWORD"']
+    env_file: judge0.conf
+    logging: *default-logging
+    restart: always
+
+volumes:
+  judge0-data:

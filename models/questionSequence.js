@@ -1,5 +1,38 @@
 const mongoose = require("mongoose");
 
+// A question answered with code and judged against test cases (HackerRank / LeetCode style).
+// The program reads stdin and prints stdout. `starterCode` already contains the input parsing, so the candidate
+// only writes the function. Test cases marked `sample` are shown to the candidate; the rest stay on the server.
+const testCaseSchema = new mongoose.Schema(
+  {
+    input: { type: String, default: "", maxlength: 1_000_000 },
+    expected: { type: String, required: true, maxlength: 1_000_000 },
+    sample: { type: Boolean, default: false },
+    weight: { type: Number, default: 1, min: 0 },
+  },
+  { _id: false }
+);
+
+const CODING_LANGUAGES = ["javascript", "python", "java", "cpp"];
+const codingSchema = new mongoose.Schema(
+  {
+    languages: { type: [{ type: String, enum: CODING_LANGUAGES }], default: CODING_LANGUAGES },
+    timeLimitMs: { type: Number, default: 2000, min: 100, max: 10_000 }, // CPU time per test case, C++ baseline
+    memoryLimitMb: { type: Number, default: 256, min: 16, max: 512 },
+    compare: { type: String, enum: ["lines", "tokens"], default: "lines" },
+    starterCode: { javascript: String, python: String, java: String, cpp: String },
+    testCases: {
+      type: [testCaseSchema],
+      default: [],
+      validate: [
+        { validator: (v) => v.length >= 1 && v.length <= 20, message: "A coding question needs 1 to 20 test cases" },
+        { validator: (v) => v.some((t) => t.sample), message: "Mark at least one test case as a sample" },
+      ],
+    },
+  },
+  { _id: false }
+);
+
 // One stage of an assessment: an open-ended scenario the candidate answers in writing.
 const questionSchema = new mongoose.Schema(
   {
@@ -9,27 +42,14 @@ const questionSchema = new mongoose.Schema(
     guidance: { type: String, trim: true, maxlength: 2000 },
     // Optional rubric axis for the scorer, e.g. "Technical Correctness". Blank = generic "Answer Quality".
     axis: { type: String, trim: true, maxlength: 60 },
-    // What the candidate does: "code" (editor + judged against testCases), "design" (long structured written
-    // answer, graded by the AI against `guidance` as a rubric) or "written". Unset = "code" in SDE, else "written".
-    kind: { type: String, enum: ["code", "design", "written"] },
-    // Judged like HackerRank/LeetCode: candidate code reads stdin and prints to stdout. Hidden cases are never
-    // sent to candidates. Score = 5 * passed / total.
-    testCases: {
-      type: [new mongoose.Schema({
-        input: { type: String, default: "", maxlength: 2_000_000 },
-        expected: { type: String, required: true, maxlength: 2_000_000 },
-        hidden: { type: Boolean, default: false },
-      }, { _id: false })],
-      default: undefined,
-    },
-    timeLimitMs: { type: Number, min: 500, max: 10000 },
-    memoryLimitKb: { type: Number, min: 16000, max: 512000 },
     // Optional claim from an "AI copilot" that the candidate is expected to scrutinise. Shown to the
     // candidate with the question, and given to the scorer.
     trapClaim: { type: String, trim: true, maxlength: 1000 },
     // Whether the AI Helper may be used on this question. Default-deny. SDE / Non-SDE sequences must
     // be 10 questions: Q1-Q5 false, Q6-Q10 true (see config/interviewTypes.validateAiSplit).
     aiAllowed: { type: Boolean, default: false },
+    // Present = a coding question judged by test cases. Never sent to candidates whole: only the samples are.
+    coding: { type: codingSchema, default: undefined },
     // Multiple choice (aptitude interviews). A question with `options` is auto-graded: the candidate
     // picks one, and it is correct when the picked index equals `correctIndex`. `correctIndex` is
     // recruiter-only and must never be sent to candidates. `guidance` can hold the explanation.
@@ -69,6 +89,8 @@ const questionSequenceSchema = new mongoose.Schema(
       enum: ['SDE', 'Manufacturing', 'Aptitude', 'General'],
       default: 'General'
     },
+    // Which SDE round this is. Lets recruiters pick a DSA, development (machine coding) or system design sequence.
+    track: { type: String, enum: ["dsa", "development", "system-design"] },
     // Background notes the Helper searches when answering hints. Paragraphs separated by a blank line.
     // Keep it neutral: it is given to the Helper, so don't put the answers in it.
     sourceMaterial: { type: String, maxlength: 20000 },

@@ -1,0 +1,2220 @@
+diff -ruN a/.env.example b/.env.example
+--- a/.env.example	2026-12-03 05:59:00.378831876 +0000
++++ b/.env.example	2026-12-03 05:59:00.381276404 +0000
+@@ -25,3 +25,11 @@
+ # JUDGE0_AUTH_TOKEN=
+ # JUDGE0_AUTH_HEADER=X-Auth-Token
+ # JUDGE0_LANGUAGE_IDS={"python":100}
++
++# ---- Code runner for test-case questions (see deploy/judge0/README.md) ----
++# REQUIRED in production: your own Judge0 on a separate host. The server refuses the shared public
++# instance when NODE_ENV=production (set ALLOW_PUBLIC_JUDGE0=true only for a demo).
++# JUDGE0_URL=http://10.0.0.5:2358
++# JUDGE0_AUTH_TOKEN=same-value-as-AUTHN_TOKEN-in-judge0.conf
++# How many final submits may be judged at the same time by this API process (default 6).
++# JUDGE_CONCURRENCY=6
+diff -ruN a/config/interviewTypes.js b/config/interviewTypes.js
+--- a/config/interviewTypes.js	2026-12-03 05:59:00.378910567 +0000
++++ b/config/interviewTypes.js	2026-12-03 05:59:00.381369866 +0000
+@@ -20,6 +20,8 @@
+ const isInterviewType = (value) => typeof value === "string" && CREATABLE_TYPES.includes(value);
+ const APTITUDE_DOMAIN = "Aptitude";
+ const MAX_APTITUDE_QUESTIONS = 30;
++const isCodingQuestion = (q) => Array.isArray(q?.coding?.testCases) && q.coding.testCases.length > 0;
++const MAX_CODING_CHARS = 10_000;
+ const isMultipleChoice = (q) => Array.isArray(q?.options) && q.options.length > 0;
+ // 1 point for a multiple-choice question, 5 for a written one.
+ const maxScoreFor = (questions) => questions.reduce((sum, q) => sum + (isMultipleChoice(q) ? 1 : 5), 0);
+@@ -122,6 +124,6 @@
+ const sectionFor = (index, noAi = AI_SPLIT.noAi) => (index < noAi ? "no-ai" : "ai");
+ 
+ module.exports = {
+-  INTERVIEW_TYPES, CREATABLE_TYPES, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice, maxScoreFor, sectionOf, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
++  INTERVIEW_TYPES, CREATABLE_TYPES, isCodingQuestion, MAX_CODING_CHARS, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice, maxScoreFor, sectionOf, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
+   AI_SPLIT, MAX_QUESTIONS, splitFor, noAiCount, buildSlots, validateSlots, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
+ };
+\ No newline at end of file
+diff -ruN a/controllers/assessments.js b/controllers/assessments.js
+--- a/controllers/assessments.js	2026-12-03 05:59:00.378938820 +0000
++++ b/controllers/assessments.js	2026-12-03 05:59:00.381406404 +0000
+@@ -485,6 +485,15 @@
+           maxScore: isMultipleChoice ? 1 : 5,
+           trapClaim: q.trapClaim ?? null,
+           skipped: attempt.skippedStages.includes(i),
++          // Coding stages: how the final submission did against the test cases (verdicts only, no hidden data).
++          // Recruiter-only, but the test cases themselves are shown only as counts and verdicts.
++          coding: q.coding
++            ? {
++                hiddenCount: q.coding.testCases.filter((t) => !t.sample).length,
++                sampleCount: q.coding.testCases.filter((t) => t.sample).length,
++                result: attempt.testResults.find((r) => r.stage === i) ?? null,
++              }
++            : null,
+           answer:
+             attempt.skippedStages.includes(i)
+               ? null
+diff -ruN a/controllers/attempts.js b/controllers/attempts.js
+--- a/controllers/attempts.js	2026-12-03 05:59:00.378968532 +0000
++++ b/controllers/attempts.js	2026-12-03 05:59:00.381435257 +0000
+@@ -3,7 +3,9 @@
+ const ProctorEvent = require("../models/proctorEvent");
+ const { logEvent } = require("../services/proctor");
+ const ai = require("../services/aiService");
+-const { sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateSlots, sectionOf, splitFor, noAiCount, AI_SPLIT, isMultipleChoice } = require("../config/interviewTypes");
++const judgeLib = require("../services/codeJudge");
++const { CodeRunnerError } = require("../services/codeRunner");
++const { isCodingQuestion, MAX_CODING_CHARS, sequenceMatchesType, isAptitude, usesAiSplit, isAiAllowed, validateSlots, sectionOf, splitFor, noAiCount, AI_SPLIT, isMultipleChoice } = require("../config/interviewTypes");
+ 
+ const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+ // Network lag / slow clocks: accept an action that lands this long after expiry.
+@@ -19,6 +21,17 @@
+   questions.map((q, i) => ({
+     prompt: q.prompt,
+     options: q.options || null,
++    // Coding: starter code and the sample cases only. Hidden cases, expected outputs and limits' internals stay here.
++    coding: isCodingQuestion(q)
++      ? {
++          languages: q.coding.languages,
++          starterCode: Object.fromEntries(q.coding.languages.map((l) => [l, q.coding.starterCode?.[l] ?? ""])),
++          samples: q.coding.testCases.filter((t) => t.sample).map((t) => ({ input: t.input, expected: t.expected })),
++          hiddenCount: q.coding.testCases.filter((t) => !t.sample).length,
++          timeLimitMs: q.coding.timeLimitMs,
++          memoryLimitMb: q.coding.memoryLimitMb,
++        }
++      : null,
+     trapClaim: q.trapClaim || null,
+     aiAllowed: isAiAllowed(q, typeOfInterview),
+     section: usesAiSplit(typeOfInterview) ? sectionOf(questions, i) : null,
+@@ -107,6 +120,29 @@
+     );
+     return;
+   }
++  if (isCodingQuestion(question)) {
++    // Deterministic: the test cases decide the score, no AI call. A runner outage throws, so the caller treats the
++    // stage as "not graded yet" and it is retried at the final submit.
++    const parsed = judgeLib.parseFenced(attempt.answers[stage]);
++    if (!parsed || !question.coding.languages.includes(parsed.language)) {
++      await Attempt.updateOne(
++        { _id: attempt._id, "evaluations.stage": { $ne: stage } },
++        { $push: { evaluations: { stage, score: 0, rationale: "No runnable code was submitted." } } }
++      );
++      return;
++    }
++    const result = await judgeLib.judge({ language: parsed.language, code: parsed.code, coding: question.coding, scope: "all" });
++    await Attempt.updateOne(
++      { _id: attempt._id, "evaluations.stage": { $ne: stage } },
++      {
++        $push: {
++          evaluations: { stage, score: judgeLib.scoreOf(result), rationale: judgeLib.rationaleOf(result) },
++          testResults: judgeLib.storedResult(stage, result),
++        },
++      }
++    );
++    return;
++  }
+   if (isMultipleChoice(question)) {
+     const { score, rationale } = gradeMultipleChoice(question, attempt.answers[stage]);
+     await Attempt.updateOne(
+@@ -438,13 +474,18 @@
+     if (!loaded) return;
+     const { attempt, questions, current, typeOfInterview } = loaded;
+ 
+-    const { questionIndex, answer } = req.body;
++    const { questionIndex, answer, language } = req.body;
+     if (questionIndex !== current) {
+       return res.status(409).json({ error: "That isn't the current stage" });
+     }
+-    const text = typeof answer === "string" ? answer.trim() : "";
++    let text = typeof answer === "string" ? answer.trim() : "";
+     if (!text) return res.status(400).json({ error: "Write an answer before submitting" });
+-    if (text.length > MAX_ANSWER_CHARS) {
++    if (isCodingQuestion(questions[current])) {
++      // For a coding stage the client sends the raw code and the language; the server builds the stored form.
++      if (!questions[current].coding.languages.includes(language)) return res.status(400).json({ error: "Unsupported language." });
++      if (text.length > MAX_CODING_CHARS) return res.status(400).json({ error: `Code can be at most ${MAX_CODING_CHARS} characters` });
++      text = judgeLib.toFenced(language, text);
++    } else if (text.length > MAX_ANSWER_CHARS) {
+       return res.status(400).json({ error: `Answers can be at most ${MAX_ANSWER_CHARS} characters` });
+     }
+     if (isMultipleChoice(questions[current])) {
+@@ -531,6 +572,49 @@
+ };
+ 
+ 
++// POST /api/attempts/:id/run-tests  { language, code }
++// The Run button on a coding stage: runs the code against the SAMPLE cases of the current question only and
++// shows input / expected / actual. Which question and which cases are decided here, never by the client.
++exports.runSampleTests = async (req, res, next) => {
++  try {
++    const loaded = await loadActiveAttempt(req, res);
++    if (!loaded) return;
++    const { attempt, questions, current } = loaded;
++    const question = questions[current];
++    if (!isCodingQuestion(question)) return res.status(400).json({ error: "This question has no test cases" });
++
++    const { language, code } = req.body;
++    if (typeof language !== "string" || !question.coding.languages.includes(language)) {
++      return res.status(400).json({ error: "Unsupported language." });
++    }
++    if (typeof code !== "string" || !code.trim()) return res.status(400).json({ error: "Write some code first." });
++    if (code.length > MAX_CODING_CHARS) return res.status(400).json({ error: `Code can be at most ${MAX_CODING_CHARS} characters.` });
++
++    let result;
++    try {
++      result = await judgeLib.judge({ language, code, coding: question.coding, scope: "samples" });
++    } catch (err) {
++      if (err instanceof CodeRunnerError) return res.status(err.status).json({ error: err.message });
++      throw err;
++    }
++
++    // Keep the run for the recruiter's coding export. Best effort.
++    try {
++      const run = {
++        stage: current, language, status: `Samples ${result.passed}/${result.total} passed`, error: result.passed !== result.total,
++        timeMs: Math.max(0, ...result.cases.map((c) => c.timeMs ?? 0)), output: judgeLib.rationaleOf(result).slice(0, 2000), at: new Date(),
++      };
++      await Attempt.updateOne({ _id: attempt._id }, { $push: { codeRuns: { $each: [run], $slice: -200 } } });
++    } catch (err) {
++      console.error("Could not record test run:", err.message);
++    }
++
++    res.json(judgeLib.publicResult(result));
++  } catch (err) {
++    next(err);
++  }
++};
++
+ // POST /api/attempts/:id/proctor  { type, at?, details? }
+ // Records a flagged event. Purely informational: it never ends or alters the attempt.
+ exports.logProctorEvent = async (req, res, next) => {
+diff -ruN a/deploy/judge0/README.md b/deploy/judge0/README.md
+--- a/deploy/judge0/README.md	1970-01-01 00:00:00.000000000 +0000
++++ b/deploy/judge0/README.md	2026-12-03 05:59:00.382326724 +0000
+@@ -0,0 +1,43 @@
++# Execution service (Judge0)
++
++Candidate code never runs in the API process. The API only sends HTTP requests to this service
++(`services/codeRunner.js`), which runs each submission in a throw-away sandbox.
++
++## Requirement -> where it is enforced
++
++| Requirement | Enforced by |
++|---|---|
++| Isolated environment | Judge0 runs every submission in its own `isolate` sandbox. Run Judge0 on a **separate host** from the API and MongoDB. |
++| Never run student code on the main server | `codeRunner.js` has no `child_process`/`eval`. In production it refuses to start a run unless `JUDGE0_URL` is set (not the shared public instance). |
++| CPU limit | `cpu_time_limit` sent with every submission (question limit x language factor), capped by `MAX_CPU_TIME_LIMIT`. |
++| Memory limit | `memory_limit` + `stack_limit` per submission, capped by `MAX_MEMORY_LIMIT`. |
++| Execution timeout | `wall_time_limit` per submission (always >= CPU limit), capped by `MAX_WALL_TIME_LIMIT`. Result is "Time limit exceeded". |
++| No filesystem access | The program only sees its own temporary box directory; `max_file_size` caps what it can write. System paths are read-only inside isolate. |
++| No network access | `enable_network: false` on every submission, and `ENABLE_NETWORK=false` / `ALLOW_ENABLE_NETWORK=false` on the server so it cannot be switched on. |
++| Kill runaway processes | isolate kills the whole box at the time limit; `max_processes_and_or_threads` (30) stops fork bombs. |
++| Separate service | This folder: its own compose file, database, queue and secret. |
++
++Defence in depth you should add outside this repo: a firewall rule so only the API host reaches port 2358, and a
++deny-all egress rule on the Judge0 host. The Judge0 containers are `privileged`, so treat that host as untrusted.
++
++## Deploy
++
++```bash
++cd deploy/judge0
++cp judge0.conf.example judge0.conf        # set AUTHN_TOKEN, REDIS_PASSWORD, POSTGRES_PASSWORD
++docker compose up -d
++curl -H "X-Auth-Token: <AUTHN_TOKEN>" http://<host>:2358/system_info
++```
++
++Then in the API's `.env`: `JUDGE0_URL=http://<host>:2358` and `JUDGE0_AUTH_TOKEN=<AUTHN_TOKEN>`.
++
++Known host gotcha (from memory of Judge0 1.13's docs, verify on your OS): Judge0 1.13 needs **cgroup v1**. Ubuntu 22.04+
++and recent Debian default to v2, so add `systemd.unified_cgroup_hierarchy=0` to the kernel command line and reboot,
++or the sandbox fails to start ("Internal Error" on every run).
++
++## Capacity
++
++A final submit is up to 20 runs. Java and C++ compile once per run, so submit time is roughly
++(runs x compile time) / workers. Raise `COUNT` (workers) on a bigger machine, and keep `MAX_QUEUE_SIZE` well above
++the number of candidates likely to finish together. If the runner is down or busy at submit time, the answer is
++still saved and graded again at the final submit (existing retry behaviour).
+diff -ruN a/deploy/judge0/docker-compose.yml b/deploy/judge0/docker-compose.yml
+--- a/deploy/judge0/docker-compose.yml	1970-01-01 00:00:00.000000000 +0000
++++ b/deploy/judge0/docker-compose.yml	2026-12-03 05:59:00.382304695 +0000
+@@ -0,0 +1,52 @@
++# Self-hosted Judge0: the separate execution service for IdolHire.
++# Run this on its OWN machine (not the API host, not the database host). Judge0 needs privileged containers
++# to build its sandbox, so anything running next to it should be assumed reachable by a sandbox escape.
++#
++#   cp judge0.conf.example judge0.conf   # then set the three secrets inside
++#   docker compose up -d
++#
++# Only the API server's address may reach port 2358: keep it bound to a private interface / security group.
++x-logging: &default-logging
++  driver: json-file
++  options:
++    max-size: 100M
++
++services:
++  server:
++    image: judge0/judge0:1.13.1
++    volumes:
++      - ./judge0.conf:/judge0.conf:ro
++    ports:
++      - "2358:2358" # restrict at the firewall / security group to the IdolHire API host only
++    privileged: true
++    logging: *default-logging
++    restart: always
++    depends_on: [db, redis]
++
++  workers:
++    image: judge0/judge0:1.13.1
++    command: ["./scripts/workers"]
++    volumes:
++      - ./judge0.conf:/judge0.conf:ro
++    privileged: true
++    logging: *default-logging
++    restart: always
++    depends_on: [db, redis]
++
++  db:
++    image: postgres:16.2
++    env_file: judge0.conf
++    volumes:
++      - judge0-data:/var/lib/postgresql/data/
++    logging: *default-logging
++    restart: always
++
++  redis:
++    image: redis:7.2.4
++    command: ["bash", "-c", 'docker-entrypoint.sh --appendonly no --requirepass "$$REDIS_PASSWORD"']
++    env_file: judge0.conf
++    logging: *default-logging
++    restart: always
++
++volumes:
++  judge0-data:
+diff -ruN a/deploy/judge0/judge0.conf.example b/deploy/judge0/judge0.conf.example
+--- a/deploy/judge0/judge0.conf.example	1970-01-01 00:00:00.000000000 +0000
++++ b/deploy/judge0/judge0.conf.example	2026-12-03 05:59:00.382314913 +0000
+@@ -0,0 +1,42 @@
++# Judge0 settings for IdolHire. Copy to judge0.conf. Names follow Judge0 CE v1.13.1's judge0.conf:
++# diff this against the judge0.conf shipped with the release you deploy.
++
++# ---- secrets (change all three) ----
++# The API sends this as the X-Auth-Token header (JUDGE0_AUTH_TOKEN in the API's .env).
++AUTHN_HEADER=X-Auth-Token
++AUTHN_TOKEN=change-me-long-random-string
++REDIS_PASSWORD=change-me
++POSTGRES_PASSWORD=change-me
++
++# ---- database / redis (defaults of the compose file) ----
++REDIS_HOST=redis
++POSTGRES_HOST=db
++POSTGRES_DB=judge0
++POSTGRES_USER=judge0
++
++# ---- sandbox ----
++# No network for submitted code, and the API may not switch it on per submission.
++ENABLE_NETWORK=false
++ALLOW_ENABLE_NETWORK=false
++
++# Ceilings the API's per-question limits can never exceed (API values are in the same units).
++MAX_CPU_TIME_LIMIT=15
++MAX_WALL_TIME_LIMIT=40
++MAX_MEMORY_LIMIT=512000
++MAX_STACK_LIMIT=128000
++MAX_MAX_PROCESSES_AND_OR_THREADS=120
++MAX_MAX_FILE_SIZE=4096
++
++# ---- capacity ----
++# A final submit is up to 20 runs, and a cohort tends to finish together. Default queue size is 100: too small.
++MAX_QUEUE_SIZE=2000
++# Parallel runs. Default is 2 x CPU cores. Compiled languages compile once per test case, so more workers = faster submits.
++# COUNT=8
++ENABLE_BATCHED_SUBMISSIONS=true
++MAX_SUBMISSION_BATCH_SIZE=20
++
++# Not used by IdolHire: keep these switched off.
++ENABLE_CALLBACKS=false
++ENABLE_SUBMISSION_DELETE=false
++ENABLE_ADDITIONAL_FILES=false
++JUDGE0_TELEMETRY_ENABLE=false
+diff -ruN a/docs/CODING_AND_SDE_INTERVIEWS.md b/docs/CODING_AND_SDE_INTERVIEWS.md
+--- a/docs/CODING_AND_SDE_INTERVIEWS.md	1970-01-01 00:00:00.000000000 +0000
++++ b/docs/CODING_AND_SDE_INTERVIEWS.md	2026-12-03 05:59:00.382355633 +0000
+@@ -0,0 +1,88 @@
++# Test-case coding questions and the SDE interview tracks
++
++## What was added
++
++**Coding questions judged by test cases** (HackerRank / LeetCode style) for SDE interviews.
++
++Candidate experience on a coding stage:
++- Problem statement, 2-3 **sample cases** (input and expected output), starter code per language (Python, JS, Java, C++).
++  The starter already parses stdin, so the candidate writes the function/class.
++- **Run sample tests**: per-case Passed / Wrong answer / Time limit / Runtime error / Compilation error, with
++  input / expected / their output for failing samples. **Custom input** runs the code on any stdin.
++- **Submit** (final, as before): runs every case including hidden ones. Only verdicts are shown for hidden cases.
++  The score is the test result; no AI call is made for these stages.
++
++Scoring (0-5, same scale as other written stages): all cases pass = 5; otherwise `floor(5 x weight passed / total)`
++capped at 4; compile error = 0. Rationale looks like
++`Passed 7/10 test cases (sample 2/2, hidden 5/8). slowest case 312 ms. first failure: Time limit exceeded on hidden case 9.`
++
++Recruiters see the per-case verdict strip, language, and compile errors on the result page; the coding export now
++reports `N/M test cases passed`.
++
++## How a submission flows
++
++```
++browser --Run--> POST /api/attempts/:id/run-tests  -> judge(samples)  --\
++browser --Submit-> POST /api/attempts/:id/answers  -> judge(all cases) ---> codeRunner -> Judge0 (separate host)
++                         (server picks the question and cases from the attempt, never from the client)
++```
++
++Hidden inputs/expected outputs are only ever read in `services/codeJudge.js`; `publicResult` and `storedResult`
++strip them, and the candidate payload (`questionsForCandidate`) only includes samples.
++
++## Files
++
++Backend: `services/codeRunner.js` (limits, batch API, production guard), `services/codeJudge.js` (verdicts, scoring),
++`models/questionSequence.js` (`coding`, `track`), `models/attempt.js` (`testResults`), `controllers/attempts.js`,
++`routes/attempts.js`, `scripts/codingProblems.js` + `scripts/seed.js`, `deploy/judge0/*`, `test/codeJudge.test.js`.
++Frontend: `candidate/CodingPanel.jsx`, `candidate/assessmentTest.jsx`, `recruiter/assessmentResult.jsx`.
++
++Seeded (run `npm run seed`): **SDE: DSA Coding Challenges (Test Cases)** (Two Sum, Valid Brackets, Merge Intervals |
++Islands, Top-K) and **SDE: Machine Coding (Test Cases)** (LRU Cache | Rate Limiter). Expected outputs are computed by
++reference solutions at seed time and were cross-checked against independent Python solutions.
++
++## Adding a problem
++
++Add an object to `scripts/codingProblems.js`: `prompt`, `guidance`, `solve(input) -> expected output`, `tests()`
++(mark 2-3 `sample: true`; include edge cases and one large case that breaks the naive solution), and `starter`
++for each language. Keep a test input under ~1 MB and a problem to <= 20 cases.
++
++## SDE tracks (what the model is ready for)
++
++`QuestionSequence.track` is `dsa | development | system-design`. Recruiters still pick type "SDE", then a sequence;
++the track says which round it is.
++
++| Track | Status | Notes |
++|---|---|---|
++| `dsa` | Built | Function-style problems, hidden tests, big-input cases. |
++| `development` (machine coding / low-level design) | Built on the same engine | Class-based problems driven by an operation list on stdin (LRU Cache, Rate Limiter). Hidden tests check behaviour and speed. Rubric points (separation of concerns, extensibility) go in `guidance` for the recruiter. |
++| `system-design` | Not built; shape below | Open-ended, graded by the existing AI scorer. |
++
++### System design: proposed shape (small change on top of what exists)
++
++A system design interview maps well onto the existing staged flow: each stage is one step of the conversation an SDE
++interviewer would have, and answers are final per stage.
++
++1. Requirements and scale estimates (functional / non-functional, QPS, storage)
++2. API and data model
++3. High-level architecture (components, request path, optional diagram)
++4. Deep dive on one bottleneck (the question names it: hot keys, fan-out, consistency)
++5. Failure modes and trade-offs ("a region goes down", "traffic grows 10x")
++
++Proposed question fields: `design: { sections: [{ id, title, hint, maxChars }], diagram: "mermaid" | "none" }`.
++Candidate UI: one box per section (+ a Mermaid text box with live preview). The answer is stored as one markdown
++string with a heading per section, so `/evaluate` can score it with a rubric in `guidance` and **no AI service
++contract change** is needed (the AI service owner may want to tune the prompt for design answers). The Helper already
++fits a "ask the AI interviewer for a nudge" stage. No code runner is involved, so none of the sandbox rules apply.
++
++## Known limits
++
++- Only tested against a mock Judge0 (request shape, batching, limits, verdict mapping). Run a real submission end to
++  end on your own instance before relying on it.
++- Starter code, builds and the frontend were syntax-checked (Python, C++ and Java templates compiled and ran);
++  the React build was not run (no `npm install` in the sandbox).
++- Recruiters cannot yet author test-case questions in the UI: they pick seeded sequences. A custom override
++  replaces a coding slot with a plain written question.
++- Each Java/C++ test run compiles again. If submits feel slow, add Judge0 workers, or move to one run per submission
++  with a driver that loops over the cases.
++- Submit is final once per stage (as for other questions), not repeatable like LeetCode.
+diff -ruN a/models/attempt.js b/models/attempt.js
+--- a/models/attempt.js	2026-12-03 05:59:00.379140153 +0000
++++ b/models/attempt.js	2026-12-03 05:59:00.381602937 +0000
+@@ -36,6 +36,25 @@
+   { _id: false }
+ );
+ 
++// How the final submission of a coding stage did against its test cases. Hidden inputs/outputs are never stored here.
++const testResultSchema = new mongoose.Schema(
++  {
++    stage: { type: Number, required: true },
++    language: String,
++    passed: Number,
++    total: Number,
++    score: Number,
++    compileError: { type: String, maxlength: 1000 },
++    cases: [
++      new mongoose.Schema(
++        { index: Number, sample: Boolean, verdict: String, timeMs: Number, memoryKb: Number },
++        { _id: false }
++      ),
++    ],
++  },
++  { _id: false }
++);
++
+ // One candidate's go at one assessment.
+ const attemptSchema = new mongoose.Schema(
+   {
+@@ -55,6 +74,7 @@
+     skippedStages: { type: [Number], default: [] },
+     lockedStages: { type: [Number], default: [] },
+     helperMessages: { type: [helperMessageSchema], default: [] },
++    testResults: { type: [testResultSchema], default: [] }, // coding stages, one per graded submission
+     codeRuns: { type: [codeRunSchema], default: [] }, // sandbox runs (capped at 200 per attempt)
+     // Stages where the candidate actually asked the Helper something (only ever AI-enabled stages).
+     aiUsedStages: { type: [Number], default: [] },
+diff -ruN a/models/questionSequence.js b/models/questionSequence.js
+--- a/models/questionSequence.js	2026-12-03 05:59:00.379190826 +0000
++++ b/models/questionSequence.js	2026-12-03 05:59:00.381650318 +0000
+@@ -1,5 +1,38 @@
+ const mongoose = require("mongoose");
+ 
++// A question answered with code and judged against test cases (HackerRank / LeetCode style).
++// The program reads stdin and prints stdout. `starterCode` already contains the input parsing, so the candidate
++// only writes the function. Test cases marked `sample` are shown to the candidate; the rest stay on the server.
++const testCaseSchema = new mongoose.Schema(
++  {
++    input: { type: String, default: "", maxlength: 1_000_000 },
++    expected: { type: String, required: true, maxlength: 1_000_000 },
++    sample: { type: Boolean, default: false },
++    weight: { type: Number, default: 1, min: 0 },
++  },
++  { _id: false }
++);
++
++const CODING_LANGUAGES = ["javascript", "python", "java", "cpp"];
++const codingSchema = new mongoose.Schema(
++  {
++    languages: { type: [{ type: String, enum: CODING_LANGUAGES }], default: CODING_LANGUAGES },
++    timeLimitMs: { type: Number, default: 2000, min: 100, max: 10_000 }, // CPU time per test case, C++ baseline
++    memoryLimitMb: { type: Number, default: 256, min: 16, max: 512 },
++    compare: { type: String, enum: ["lines", "tokens"], default: "lines" },
++    starterCode: { javascript: String, python: String, java: String, cpp: String },
++    testCases: {
++      type: [testCaseSchema],
++      default: [],
++      validate: [
++        { validator: (v) => v.length >= 1 && v.length <= 20, message: "A coding question needs 1 to 20 test cases" },
++        { validator: (v) => v.some((t) => t.sample), message: "Mark at least one test case as a sample" },
++      ],
++    },
++  },
++  { _id: false }
++);
++
+ // One stage of an assessment: an open-ended scenario the candidate answers in writing.
+ const questionSchema = new mongoose.Schema(
+   {
+@@ -15,6 +48,8 @@
+     // Whether the AI Helper may be used on this question. Default-deny. SDE / Non-SDE sequences must
+     // be 10 questions: Q1-Q5 false, Q6-Q10 true (see config/interviewTypes.validateAiSplit).
+     aiAllowed: { type: Boolean, default: false },
++    // Present = a coding question judged by test cases. Never sent to candidates whole: only the samples are.
++    coding: { type: codingSchema, default: undefined },
+     // Multiple choice (aptitude interviews). A question with `options` is auto-graded: the candidate
+     // picks one, and it is correct when the picked index equals `correctIndex`. `correctIndex` is
+     // recruiter-only and must never be sent to candidates. `guidance` can hold the explanation.
+@@ -54,6 +89,8 @@
+       enum: ['SDE', 'Manufacturing', 'Aptitude', 'General'],
+       default: 'General'
+     },
++    // Which SDE round this is. Lets recruiters pick a DSA, development (machine coding) or system design sequence.
++    track: { type: String, enum: ["dsa", "development", "system-design"] },
+     // Background notes the Helper searches when answering hints. Paragraphs separated by a blank line.
+     // Keep it neutral: it is given to the Helper, so don't put the answers in it.
+     sourceMaterial: { type: String, maxlength: 20000 },
+diff -ruN a/routes/attempts.js b/routes/attempts.js
+--- a/routes/attempts.js	2026-12-03 05:59:00.379305409 +0000
++++ b/routes/attempts.js	2026-12-03 05:59:00.381770401 +0000
+@@ -1,6 +1,6 @@
+ const express = require("express");
+ const rateLimit = require("express-rate-limit");
+-const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
++const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runSampleTests, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
+ const { requireAuth, requireRole } = require("../middleware/auth");
+ 
+ const router = express.Router();
+@@ -24,6 +24,16 @@
+   message: { error: "You're asking the Helper too quickly. Wait a moment." },
+ });
+ 
++// Each press of Run on a coding stage is a few runs on the code runner, so cap them per candidate.
++const testRunLimiter = rateLimit({
++  windowMs: 60 * 1000,
++  limit: 12,
++  standardHeaders: true,
++  legacyHeaders: false,
++  keyGenerator: (req) => String(req.user._id),
++  message: { error: "You're running tests too quickly. Wait a moment." },
++});
++
+ // Generous cap: tab switches and clipboard use can be frequent, but this stops log flooding.
+ const proctorLimiter = rateLimit({
+   windowMs: 60 * 1000,
+@@ -39,6 +49,7 @@
+ router.post("/:id/helper", helperLimiter, askHelperHint);
+ router.post("/:id/lock", lockHelper);
+ router.post("/:id/answers", saveAnswer);
++router.post("/:id/run-tests", testRunLimiter, runSampleTests);
+ router.post("/:id/skip", skipQuestion);
+ router.post("/:id/submit", submitAttempt);
+ router.post("/:id/proctor", proctorLimiter, logProctorEvent);
+diff -ruN a/routes/sandbox.js b/routes/sandbox.js
+--- a/routes/sandbox.js	2026-12-03 05:59:00.379343346 +0000
++++ b/routes/sandbox.js	2026-12-03 05:59:00.381813946 +0000
+@@ -10,7 +10,7 @@
+ // Allowlist: the client sends one of these keys, never a free-form language name. The runner service
+ // maps each key to the matching Judge0 language.
+ const LANGUAGES = new Set(["javascript", "python", "java", "cpp"]);
+-const MAX_CODE_CHARS = 4000;
++const MAX_CODE_CHARS = 10_000; // matches MAX_CODING_CHARS for test-case questions
+ const MAX_STDIN_CHARS = 2000;
+ const MAX_OUTPUT_CHARS = 10_000;
+ 
+diff -ruN a/scripts/codingProblems.js b/scripts/codingProblems.js
+--- a/scripts/codingProblems.js	1970-01-01 00:00:00.000000000 +0000
++++ b/scripts/codingProblems.js	2026-12-03 05:59:00.381894900 +0000
+@@ -0,0 +1,1015 @@
++// Coding problems judged by test cases (HackerRank / LeetCode style), used by `npm run seed`.
++//
++// Each problem has a reference solution (`solve`: input text -> expected output text). The seed script runs it
++// to produce every expected output, so the answers are computed rather than typed by hand. Test inputs are
++// either written out or built by seeded generators, so re-seeding always produces the same cases.
++//
++// All inputs are whitespace-separated tokens. The starter code per language already parses them, so the
++// candidate only writes the function (or class) marked in it.
++
++// ---------- deterministic randomness ----------
++function rng(seed) {
++  let s = seed >>> 0;
++  return () => {
++    s = (s + 0x6d2b79f5) >>> 0;
++    let t = s;
++    t = Math.imul(t ^ (t >>> 15), t | 1);
++    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
++    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
++  };
++}
++const ri = (r, lo, hi) => lo + Math.floor(r() * (hi - lo + 1));
++
++// ---------- Two Sum ----------
++const twoSum = {
++  axis: "Arrays & Hashing",
++  prompt: [
++    "Two Sum",
++    "",
++    "Given an array of integers and a target, find the two different positions i < j whose values add up to the target. Exactly one such pair exists.",
++    "",
++    "Input: n on the first line, the n integers on the second line, the target on the third line.",
++    "Output: i and j (0-based, i < j) separated by a space.",
++    "",
++    "Constraints: 2 <= n <= 100000, values and target fit in a 32-bit signed integer. Aim for better than O(n^2).",
++  ].join("\n"),
++  guidance:
++    "Strong: one pass with a hash map from value to index (O(n) time, O(n) space). Brute force is O(n^2) and fails the largest hidden case. Cases cover duplicates (3 + 3), negatives, the pair at the very end and n = 100000.",
++  solve(input) {
++    const t = input.split(/\s+/).filter(Boolean).map(Number);
++    const n = t[0];
++    const nums = t.slice(1, 1 + n);
++    const target = t[1 + n];
++    const seen = new Map();
++    for (let j = 0; j < n; j++) {
++      if (seen.has(target - nums[j])) return `${seen.get(target - nums[j])} ${j}`;
++      seen.set(nums[j], j);
++    }
++    throw new Error("no pair");
++  },
++  tests() {
++    const mk = (nums, target) => `${nums.length}\n${nums.join(" ")}\n${target}\n`;
++    const r = rng(11);
++    // Random distinct values with exactly one pair that sums to the target.
++    const unique = (n, lo, hi) => {
++      for (;;) {
++        const set = new Set();
++        while (set.size < n) set.add(ri(r, lo, hi));
++        const nums = [...set];
++        const i = ri(r, 0, n - 2);
++        const j = ri(r, i + 1, n - 1);
++        const target = nums[i] + nums[j];
++        const count = new Map(nums.map((v) => [v, 1]));
++        let pairs = 0;
++        for (const v of nums) if (v < target - v && count.has(target - v)) pairs++;
++        if (pairs === 1) return mk(nums, target);
++      }
++    };
++    const big = [];
++    for (let k = 0; k < 99998; k++) big.push(k + 1);
++    big.push(1_000_001, 1_000_002);
++    return [
++      { sample: true, input: mk([2, 7, 11, 15], 9) },
++      { sample: true, input: mk([3, 2, 4], 6) },
++      { input: mk([3, 3], 6) },
++      { input: mk([-1, -2, -3, -4, -5], -8) },
++      { input: mk([0, 4, 3, 0], 0) },
++      { input: mk([1000000000, 5, -1000000000, 7], 12) },
++      { input: unique(50, -1000, 1000) },
++      { input: unique(2000, -1_000_000, 1_000_000) },
++      { input: mk(big, 2_000_003) }, // pair at the very end, n = 100000: O(n^2) will not finish
++    ];
++  },
++  starter: {
++    python: String.raw`import sys
++
++def solve(nums, target):
++    # Return the two indices [i, j] with i < j whose values add up to target.
++    return [0, 1]
++
++def main():
++    data = sys.stdin.read().split()
++    n = int(data[0])
++    nums = [int(x) for x in data[1:1 + n]]
++    target = int(data[1 + n])
++    i, j = solve(nums, target)
++    print(i, j)
++
++main()
++`,
++    javascript: String.raw`const data = require("fs").readFileSync(0, "utf8").split(/\s+/).filter(Boolean);
++
++function solve(nums, target) {
++  // Return the two indices [i, j] with i < j whose values add up to target.
++  return [0, 1];
++}
++
++const n = Number(data[0]);
++const nums = data.slice(1, 1 + n).map(Number);
++const target = Number(data[1 + n]);
++const [i, j] = solve(nums, target);
++console.log(i + " " + j);
++`,
++    java: String.raw`import java.util.*;
++
++public class Main {
++    static int[] solve(int[] nums, int target) {
++        // Return the two indices {i, j} with i < j whose values add up to target.
++        return new int[]{0, 1};
++    }
++
++    public static void main(String[] args) {
++        Scanner in = new Scanner(System.in);
++        int n = in.nextInt();
++        int[] nums = new int[n];
++        for (int k = 0; k < n; k++) nums[k] = in.nextInt();
++        int target = in.nextInt();
++        int[] r = solve(nums, target);
++        System.out.println(r[0] + " " + r[1]);
++    }
++}
++`,
++    cpp: String.raw`#include <bits/stdc++.h>
++using namespace std;
++
++vector<int> solve(const vector<int>& nums, int target) {
++    // Return the two indices {i, j} with i < j whose values add up to target.
++    return {0, 1};
++}
++
++int main() {
++    ios::sync_with_stdio(false);
++    cin.tie(nullptr);
++    int n;
++    cin >> n;
++    vector<int> nums(n);
++    for (auto& x : nums) cin >> x;
++    int target;
++    cin >> target;
++    vector<int> r = solve(nums, target);
++    cout << r[0] << " " << r[1] << "\n";
++}
++`,
++  },
++};
++
++// ---------- Valid Parentheses ----------
++const validParens = {
++  axis: "Stacks",
++  prompt: [
++    "Valid Brackets",
++    "",
++    "A string contains only the characters ( ) [ ] { }. It is valid when every opening bracket is closed by the same type of bracket, in the correct order.",
++    "",
++    "Input: one line with the string.",
++    "Output: true if it is valid, otherwise false.",
++    "",
++    "Constraints: 1 <= length <= 200000.",
++  ].join("\n"),
++  guidance:
++    "Strong: a stack. Push openers; on a closer the stack must be non-empty and its top must match; at the end it must be empty. O(n) time and space. A counter per bracket type is wrong ('([)]'). Hidden cases include a lone closer, odd length, and 100000 nested brackets (deep recursion or O(n^2) string replacement fails).",
++  solve(input) {
++    const s = input.trim();
++    const pair = { ")": "(", "]": "[", "}": "{" };
++    const st = [];
++    for (const c of s) {
++      if (pair[c]) {
++        if (st.pop() !== pair[c]) return "false";
++      } else st.push(c);
++    }
++    return st.length === 0 ? "true" : "false";
++  },
++  tests() {
++    const r = rng(23);
++    const open = "([{";
++    const close = ")]}";
++    const balanced = (pairs) => {
++      const out = [];
++      const st = [];
++      let opened = 0;
++      while (out.length < pairs * 2) {
++        if (opened < pairs && (st.length === 0 || r() < 0.55)) {
++          const k = ri(r, 0, 2);
++          out.push(open[k]);
++          st.push(close[k]);
++          opened++;
++        } else out.push(st.pop());
++      }
++      return out.join("");
++    };
++    const nested = "(".repeat(100000) + ")".repeat(100000);
++    return [
++      { sample: true, input: "()[]{}\n" },
++      { sample: true, input: "([)]\n" },
++      { input: "{[]}\n" },
++      { input: "(\n" },
++      { input: ")(\n" },
++      { input: "((()\n" },
++      { input: "]\n" },
++      { input: balanced(40) + "\n" },
++      { input: balanced(5000) + "\n" },
++      { input: balanced(5000).slice(0, -1) + "}\n" },
++      { input: nested + "\n" },
++    ];
++  },
++  starter: {
++    python: String.raw`import sys
++
++def solve(s):
++    # Return True if every bracket in s is closed correctly.
++    return False
++
++def main():
++    s = sys.stdin.read().strip()
++    print("true" if solve(s) else "false")
++
++main()
++`,
++    javascript: String.raw`const s = require("fs").readFileSync(0, "utf8").trim();
++
++function solve(s) {
++  // Return true if every bracket in s is closed correctly.
++  return false;
++}
++
++console.log(solve(s) ? "true" : "false");
++`,
++    java: String.raw`import java.util.*;
++
++public class Main {
++    static boolean solve(String s) {
++        // Return true if every bracket in s is closed correctly.
++        return false;
++    }
++
++    public static void main(String[] args) {
++        Scanner in = new Scanner(System.in);
++        String s = in.next();
++        System.out.println(solve(s) ? "true" : "false");
++    }
++}
++`,
++    cpp: String.raw`#include <bits/stdc++.h>
++using namespace std;
++
++bool solve(const string& s) {
++    // Return true if every bracket in s is closed correctly.
++    return false;
++}
++
++int main() {
++    string s;
++    cin >> s;
++    cout << (solve(s) ? "true" : "false") << "\n";
++}
++`,
++  },
++};
++
++// ---------- Merge Intervals ----------
++const mergeIntervals = {
++  axis: "Sorting & Intervals",
++  prompt: [
++    "Merge Intervals",
++    "",
++    "Given a list of closed intervals [start, end], merge every group of overlapping intervals. Intervals that touch (one ends where the next starts) also merge.",
++    "",
++    "Input: n on the first line, then n lines each with start and end.",
++    "Output: the merged intervals sorted by start, one per line as 'start end'.",
++    "",
++    "Constraints: 1 <= n <= 20000, start <= end, values fit in a 32-bit signed integer. The input is not sorted.",
++  ].join("\n"),
++  guidance:
++    "Strong: sort by start, then sweep, extending the current interval while next.start <= current.end. O(n log n). Credit handling of touching intervals, nested intervals, and negative values. Not sorting first is the usual failure.",
++  solve(input) {
++    const t = input.split(/\s+/).filter(Boolean).map(Number);
++    const n = t[0];
++    const iv = [];
++    for (let i = 0; i < n; i++) iv.push([t[1 + 2 * i], t[2 + 2 * i]]);
++    iv.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
++    const out = [];
++    for (const [s, e] of iv) {
++      if (out.length && s <= out[out.length - 1][1]) out[out.length - 1][1] = Math.max(out[out.length - 1][1], e);
++      else out.push([s, e]);
++    }
++    return out.map((x) => x.join(" ")).join("\n");
++  },
++  tests() {
++    const mk = (iv) => `${iv.length}\n${iv.map((x) => x.join(" ")).join("\n")}\n`;
++    const r = rng(37);
++    const random = (n, span, maxLen) => {
++      const iv = [];
++      for (let i = 0; i < n; i++) {
++        const s = ri(r, -span, span);
++        iv.push([s, s + ri(r, 0, maxLen)]);
++      }
++      return iv;
++    };
++    return [
++      { sample: true, input: mk([[1, 3], [2, 6], [8, 10], [15, 18]]) },
++      { sample: true, input: mk([[1, 4], [4, 5]]) },
++      { input: mk([[5, 5]]) },
++      { input: mk([[8, 10], [1, 3], [2, 6], [15, 18]]) }, // unsorted
++      { input: mk([[1, 10], [2, 3], [4, 5]]) }, // nested
++      { input: mk([[-10, -5], [-7, -1], [0, 0], [0, 2]]) },
++      { input: mk([[1, 2], [3, 4], [5, 6]]) }, // nothing merges
++      { input: mk(random(200, 500, 20)) },
++      { input: mk(random(20000, 1_000_000, 5_000)) },
++    ];
++  },
++  starter: {
++    python: String.raw`import sys
++
++def solve(intervals):
++    # intervals is a list of [start, end]. Return the merged intervals, sorted by start.
++    return intervals
++
++def main():
++    data = sys.stdin.read().split()
++    n = int(data[0])
++    intervals = [[int(data[1 + 2 * i]), int(data[2 + 2 * i])] for i in range(n)]
++    print("\n".join(str(a) + " " + str(b) for a, b in solve(intervals)))
++
++main()
++`,
++    javascript: String.raw`const data = require("fs").readFileSync(0, "utf8").split(/\s+/).filter(Boolean).map(Number);
++
++function solve(intervals) {
++  // intervals is an array of [start, end]. Return the merged intervals, sorted by start.
++  return intervals;
++}
++
++const n = data[0];
++const intervals = [];
++for (let i = 0; i < n; i++) intervals.push([data[1 + 2 * i], data[2 + 2 * i]]);
++console.log(solve(intervals).map((x) => x[0] + " " + x[1]).join("\n"));
++`,
++    java: String.raw`import java.util.*;
++
++public class Main {
++    static List<int[]> solve(int[][] intervals) {
++        // Return the merged intervals, sorted by start.
++        return Arrays.asList(intervals);
++    }
++
++    public static void main(String[] args) {
++        Scanner in = new Scanner(System.in);
++        int n = in.nextInt();
++        int[][] intervals = new int[n][2];
++        for (int i = 0; i < n; i++) {
++            intervals[i][0] = in.nextInt();
++            intervals[i][1] = in.nextInt();
++        }
++        StringBuilder sb = new StringBuilder();
++        for (int[] x : solve(intervals)) sb.append(x[0]).append(' ').append(x[1]).append('\n');
++        System.out.print(sb);
++    }
++}
++`,
++    cpp: String.raw`#include <bits/stdc++.h>
++using namespace std;
++
++vector<pair<int, int>> solve(vector<pair<int, int>> intervals) {
++    // Return the merged intervals, sorted by start.
++    return intervals;
++}
++
++int main() {
++    ios::sync_with_stdio(false);
++    cin.tie(nullptr);
++    int n;
++    cin >> n;
++    vector<pair<int, int>> intervals(n);
++    for (auto& p : intervals) cin >> p.first >> p.second;
++    for (auto& p : solve(intervals)) cout << p.first << " " << p.second << "\n";
++}
++`,
++  },
++};
++
++// ---------- Number of Islands ----------
++const islands = {
++  axis: "Graph Traversal",
++  prompt: [
++    "Count the Islands",
++    "",
++    "A grid is made of '1' (land) and '0' (water). An island is a group of land cells connected horizontally or vertically (not diagonally). Count the islands.",
++    "",
++    "Input: R and C on the first line, then R lines each with C characters.",
++    "Output: the number of islands.",
++    "",
++    "Constraints: 1 <= R, C <= 200.",
++  ].join("\n"),
++  guidance:
++    "Strong: scan every cell; on unvisited land count one island and flood fill with DFS or BFS (or union-find). O(R*C). Credit bounds checks, not treating diagonals as connected, and avoiding stack overflow: the all-land 200x200 case needs 40000 levels of recursion, so recursive DFS must raise the recursion limit or go iterative.",
++  solve(input) {
++    const [rc, ...rows] = input.trim().split(/\s+/);
++    const R = Number(rc);
++    const C = Number(rows.shift());
++    const g = rows.slice(0, R).map((x) => x.split(""));
++    let count = 0;
++    for (let i = 0; i < R; i++)
++      for (let j = 0; j < C; j++) {
++        if (g[i][j] !== "1") continue;
++        count++;
++        const st = [[i, j]];
++        g[i][j] = "0";
++        while (st.length) {
++          const [a, b] = st.pop();
++          for (const [da, db] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
++            const x = a + da;
++            const y = b + db;
++            if (x >= 0 && y >= 0 && x < R && y < C && g[x][y] === "1") {
++              g[x][y] = "0";
++              st.push([x, y]);
++            }
++          }
++        }
++      }
++    return String(count);
++  },
++  tests() {
++    const mk = (rows) => `${rows.length} ${rows[0].length}\n${rows.join("\n")}\n`;
++    const r = rng(53);
++    const random = (R, C, p) => Array.from({ length: R }, () => Array.from({ length: C }, () => (r() < p ? "1" : "0")).join(""));
++    const fill = (R, C, ch) => Array.from({ length: R }, () => ch.repeat(C));
++    return [
++      { sample: true, input: mk(["11000", "11000", "00100", "00011"]) },
++      { sample: true, input: mk(["111", "010", "111"]) },
++      { input: mk(["1"]) },
++      { input: mk(["0"]) },
++      { input: mk(["101010101"]) },
++      { input: mk(["10", "01"]) }, // diagonals do not connect
++      { input: mk(fill(50, 50, "0")) },
++      { input: mk(random(30, 40, 0.45)) },
++      { input: mk(random(200, 200, 0.4)) },
++      { input: mk(fill(200, 200, "1")) },
++    ];
++  },
++  starter: {
++    python: String.raw`import sys
++
++def solve(grid):
++    # grid is a list of strings made of '0' and '1'. Return the number of islands.
++    return 0
++
++def main():
++    data = sys.stdin.read().split()
++    rows = int(data[0])
++    grid = data[2:2 + rows]
++    print(solve(grid))
++
++main()
++`,
++    javascript: String.raw`const data = require("fs").readFileSync(0, "utf8").split(/\s+/).filter(Boolean);
++
++function solve(grid) {
++  // grid is an array of strings made of '0' and '1'. Return the number of islands.
++  return 0;
++}
++
++const rows = Number(data[0]);
++console.log(solve(data.slice(2, 2 + rows)));
++`,
++    java: String.raw`import java.util.*;
++
++public class Main {
++    static int solve(String[] grid) {
++        // grid rows are strings made of '0' and '1'. Return the number of islands.
++        return 0;
++    }
++
++    public static void main(String[] args) {
++        Scanner in = new Scanner(System.in);
++        int rows = in.nextInt();
++        in.nextInt();
++        String[] grid = new String[rows];
++        for (int i = 0; i < rows; i++) grid[i] = in.next();
++        System.out.println(solve(grid));
++    }
++}
++`,
++    cpp: String.raw`#include <bits/stdc++.h>
++using namespace std;
++
++int solve(const vector<string>& grid) {
++    // grid rows are strings made of '0' and '1'. Return the number of islands.
++    return 0;
++}
++
++int main() {
++    int rows, cols;
++    cin >> rows >> cols;
++    vector<string> grid(rows);
++    for (auto& row : grid) cin >> row;
++    cout << solve(grid) << "\n";
++}
++`,
++  },
++};
++
++// ---------- Top K Frequent ----------
++const topK = {
++  axis: "Heaps & Frequency",
++  prompt: [
++    "Top K Frequent Elements",
++    "",
++    "Given an array of integers and k, print the k values that occur most often. Order them by frequency, highest first; values with the same frequency are ordered by value, smallest first.",
++    "",
++    "Input: n and k on the first line, the n integers on the second line.",
++    "Output: the k values separated by spaces.",
++    "",
++    "Constraints: 1 <= k <= number of distinct values <= n <= 100000.",
++  ].join("\n"),
++  guidance:
++    "Strong: count with a hash map, then a size-k heap (O(n log k)) or bucket by frequency (O(n)). Sorting all (value, count) pairs is O(n log n) and acceptable. Credit the explicit tie-break (equal counts ordered by smaller value), negatives, and k equal to the number of distinct values.",
++  solve(input) {
++    const t = input.split(/\s+/).filter(Boolean).map(Number);
++    const [n, k] = t;
++    const cnt = new Map();
++    for (const v of t.slice(2, 2 + n)) cnt.set(v, (cnt.get(v) ?? 0) + 1);
++    return [...cnt.entries()]
++      .sort((a, b) => b[1] - a[1] || a[0] - b[0])
++      .slice(0, k)
++      .map((x) => x[0])
++      .join(" ");
++  },
++  tests() {
++    const mk = (k, nums) => `${nums.length} ${k}\n${nums.join(" ")}\n`;
++    const r = rng(71);
++    const skew = (n, distinct) => Array.from({ length: n }, () => Math.floor(distinct * r() ** 3) - 50);
++    return [
++      { sample: true, input: mk(2, [1, 1, 1, 2, 2, 3]) },
++      { sample: true, input: mk(1, [5]) },
++      { input: mk(1, [4, 4, 4, 4]) },
++      { input: mk(3, [1, 2, 3]) },
++      { input: mk(2, [-1, -1, 2, 2, 3]) }, // tie between -1 and 2: smaller first
++      { input: mk(2, [7, 7, 8, 8, 9, 9]) },
++      { input: mk(10, skew(2000, 40)) },
++      { input: mk(25, skew(100000, 500)) },
++      { input: mk(1000, Array.from({ length: 100000 }, (_, i) => i % 5000)) },
++    ];
++  },
++  starter: {
++    python: String.raw`import sys
++
++def solve(nums, k):
++    # Return the k most frequent values: highest frequency first, ties by smaller value first.
++    return []
++
++def main():
++    data = sys.stdin.read().split()
++    n, k = int(data[0]), int(data[1])
++    nums = [int(x) for x in data[2:2 + n]]
++    print(" ".join(str(x) for x in solve(nums, k)))
++
++main()
++`,
++    javascript: String.raw`const data = require("fs").readFileSync(0, "utf8").split(/\s+/).filter(Boolean).map(Number);
++
++function solve(nums, k) {
++  // Return the k most frequent values: highest frequency first, ties by smaller value first.
++  return [];
++}
++
++const [n, k] = data;
++console.log(solve(data.slice(2, 2 + n), k).join(" "));
++`,
++    java: String.raw`import java.util.*;
++
++public class Main {
++    static List<Integer> solve(int[] nums, int k) {
++        // Return the k most frequent values: highest frequency first, ties by smaller value first.
++        return new ArrayList<>();
++    }
++
++    public static void main(String[] args) {
++        Scanner in = new Scanner(System.in);
++        int n = in.nextInt(), k = in.nextInt();
++        int[] nums = new int[n];
++        for (int i = 0; i < n; i++) nums[i] = in.nextInt();
++        StringBuilder sb = new StringBuilder();
++        for (int v : solve(nums, k)) sb.append(v).append(' ');
++        System.out.println(sb.toString().trim());
++    }
++}
++`,
++    cpp: String.raw`#include <bits/stdc++.h>
++using namespace std;
++
++vector<int> solve(const vector<int>& nums, int k) {
++    // Return the k most frequent values: highest frequency first, ties by smaller value first.
++    return {};
++}
++
++int main() {
++    ios::sync_with_stdio(false);
++    cin.tie(nullptr);
++    int n, k;
++    cin >> n >> k;
++    vector<int> nums(n);
++    for (auto& x : nums) cin >> x;
++    vector<int> r = solve(nums, k);
++    for (size_t i = 0; i < r.size(); i++) cout << (i ? " " : "") << r[i];
++    cout << "\n";
++}
++`,
++  },
++};
++
++// ---------- Machine coding: LRU Cache ----------
++const lruCache = {
++  axis: "Design: LRU Cache",
++  prompt: [
++    "LRU Cache",
++    "",
++    "Implement a cache with a fixed capacity. get(key) returns the value, or -1 if the key is absent. put(key, value) inserts or updates a key. Both count as a use of that key. When a put would exceed the capacity, evict the least recently used key first.",
++    "",
++    "Both operations must run in O(1) average time.",
++    "",
++    "Input: the capacity, then the number of operations q, then q lines, each 'get key' or 'put key value'.",
++    "Output: the result of every get, one per line, in order.",
++    "",
++    "Constraints: 1 <= capacity <= 100000, 1 <= q <= 60000.",
++  ].join("\n"),
++  guidance:
++    "Strong: a hash map plus a doubly linked list (or a language's ordered map) so lookups and recency updates are O(1). Credit refreshing recency on get AND on a put of an existing key, evicting only when a NEW key overflows, and clean separation of the list and map logic. A plain list or array makes each operation O(n) and fails the large cases.",
++  solve(input) {
++    const t = input.split(/\s+/).filter(Boolean);
++    const cap = Number(t[0]);
++    const q = Number(t[1]);
++    const m = new Map();
++    const out = [];
++    let p = 2;
++    for (let i = 0; i < q; i++) {
++      if (t[p] === "get") {
++        const k = Number(t[p + 1]);
++        p += 2;
++        if (m.has(k)) {
++          const v = m.get(k);
++          m.delete(k);
++          m.set(k, v);
++          out.push(v);
++        } else out.push(-1);
++      } else {
++        const k = Number(t[p + 1]);
++        const v = Number(t[p + 2]);
++        p += 3;
++        if (m.has(k)) m.delete(k);
++        else if (m.size === cap) m.delete(m.keys().next().value);
++        m.set(k, v);
++      }
++    }
++    return out.join("\n");
++  },
++  tests() {
++    const mk = (cap, ops) => `${cap}\n${ops.length}\n${ops.join("\n")}\n`;
++    const r = rng(89);
++    const random = (cap, q, keys) =>
++      mk(cap, Array.from({ length: q }, () => (r() < 0.5 ? `get ${ri(r, 1, keys)}` : `put ${ri(r, 1, keys)} ${ri(r, 1, 1000000)}`)));
++    return [
++      { sample: true, input: mk(2, ["put 1 1", "put 2 2", "get 1", "put 3 3", "get 2", "get 3"]) },
++      { sample: true, input: mk(1, ["put 1 10", "put 2 20", "get 1", "get 2"]) },
++      { input: mk(2, ["put 1 1", "put 2 2", "put 1 100", "put 3 3", "get 1", "get 2"]) }, // updating refreshes recency
++      { input: mk(2, ["put 1 1", "put 2 2", "get 1", "get 1", "put 3 3", "get 2", "get 1", "get 3"]) },
++      { input: mk(3, ["get 5", "put 5 5", "get 5"]) },
++      { input: mk(1, ["put 1 1", "put 1 2", "get 1"]) }, // same key is not an eviction
++      { input: random(5, 500, 12) },
++      { input: random(1000, 30000, 3000) },
++      { input: random(20000, 60000, 40000) }, // O(n) per operation will not finish
++    ];
++  },
++  starter: {
++    python: String.raw`import sys
++
++class LRUCache:
++    def __init__(self, capacity):
++        pass
++
++    def get(self, key):
++        # Return the value, or -1 if the key is absent.
++        return -1
++
++    def put(self, key, value):
++        pass
++
++def main():
++    data = sys.stdin.read().split()
++    cache = LRUCache(int(data[0]))
++    q = int(data[1])
++    pos = 2
++    out = []
++    for _ in range(q):
++        if data[pos] == "get":
++            out.append(str(cache.get(int(data[pos + 1]))))
++            pos += 2
++        else:
++            cache.put(int(data[pos + 1]), int(data[pos + 2]))
++            pos += 3
++    print("\n".join(out))
++
++main()
++`,
++    javascript: String.raw`const data = require("fs").readFileSync(0, "utf8").split(/\s+/).filter(Boolean);
++
++class LRUCache {
++  constructor(capacity) {}
++
++  get(key) {
++    // Return the value, or -1 if the key is absent.
++    return -1;
++  }
++
++  put(key, value) {}
++}
++
++const cache = new LRUCache(Number(data[0]));
++const q = Number(data[1]);
++let pos = 2;
++const out = [];
++for (let i = 0; i < q; i++) {
++  if (data[pos] === "get") {
++    out.push(cache.get(Number(data[pos + 1])));
++    pos += 2;
++  } else {
++    cache.put(Number(data[pos + 1]), Number(data[pos + 2]));
++    pos += 3;
++  }
++}
++console.log(out.join("\n"));
++`,
++    java: String.raw`import java.util.*;
++
++public class Main {
++    static class LRUCache {
++        LRUCache(int capacity) {}
++
++        int get(int key) {
++            // Return the value, or -1 if the key is absent.
++            return -1;
++        }
++
++        void put(int key, int value) {}
++    }
++
++    public static void main(String[] args) {
++        Scanner in = new Scanner(System.in);
++        LRUCache cache = new LRUCache(in.nextInt());
++        int q = in.nextInt();
++        StringBuilder sb = new StringBuilder();
++        for (int i = 0; i < q; i++) {
++            String op = in.next();
++            if (op.equals("get")) sb.append(cache.get(in.nextInt())).append('\n');
++            else cache.put(in.nextInt(), in.nextInt());
++        }
++        System.out.print(sb);
++    }
++}
++`,
++    cpp: String.raw`#include <bits/stdc++.h>
++using namespace std;
++
++class LRUCache {
++public:
++    LRUCache(int capacity) {}
++
++    int get(int key) {
++        // Return the value, or -1 if the key is absent.
++        return -1;
++    }
++
++    void put(int key, int value) {}
++};
++
++int main() {
++    ios::sync_with_stdio(false);
++    cin.tie(nullptr);
++    int capacity, q;
++    cin >> capacity >> q;
++    LRUCache cache(capacity);
++    while (q--) {
++        string op;
++        cin >> op;
++        if (op == "get") {
++            int key;
++            cin >> key;
++            cout << cache.get(key) << "\n";
++        } else {
++            int key, value;
++            cin >> key >> value;
++            cache.put(key, value);
++        }
++    }
++}
++`,
++  },
++};
++
++// ---------- Machine coding: Rate limiter ----------
++const rateLimiter = {
++  axis: "Design: Rate Limiter",
++  prompt: [
++    "Sliding Window Rate Limiter",
++    "",
++    "Build a rate limiter that allows at most `limit` requests per key within any window of `window` seconds. A request at time t is allowed if fewer than `limit` ALLOWED requests for the same key happened in the time range (t - window, t]. Rejected requests do not count toward the limit.",
++    "",
++    "Input: limit, window and q on the first line, then q lines 'key t'. Times never decrease.",
++    "Output: 'true' if the request is allowed, otherwise 'false', one per line.",
++    "",
++    "Constraints: 1 <= limit <= 1000, 1 <= window <= 10^9, 1 <= q <= 60000. Keys are strings without spaces.",
++  ].join("\n"),
++  guidance:
++    "Strong: per key, a queue (deque) of allowed timestamps; drop those <= t - window, then allow if the size is below the limit. Amortised O(1) per request. Credit the exclusive left edge of the window (t - window itself has expired), counting only allowed requests, independent state per key, and discussing the memory trade-off versus a fixed window or token bucket. Resetting a counter every `window` seconds (fixed window) is wrong at the boundary.",
++  solve(input) {
++    const t = input.split(/\s+/).filter(Boolean);
++    const limit = Number(t[0]);
++    const window = Number(t[1]);
++    const q = Number(t[2]);
++    const per = new Map();
++    const out = [];
++    for (let i = 0; i < q; i++) {
++      const key = t[3 + 2 * i];
++      const time = Number(t[4 + 2 * i]);
++      if (!per.has(key)) per.set(key, { q: [], head: 0 });
++      const s = per.get(key);
++      while (s.head < s.q.length && s.q[s.head] <= time - window) s.head++;
++      if (s.q.length - s.head < limit) {
++        s.q.push(time);
++        out.push("true");
++      } else out.push("false");
++    }
++    return out.join("\n");
++  },
++  tests() {
++    const mk = (limit, window, reqs) => `${limit} ${window} ${reqs.length}\n${reqs.map((x) => x.join(" ")).join("\n")}\n`;
++    const r = rng(97);
++    const random = (limit, window, q, keys, maxStep) => {
++      let time = 0;
++      return mk(limit, window, Array.from({ length: q }, () => [`user${ri(r, 1, keys)}`, (time += ri(r, 0, maxStep))]));
++    };
++    return [
++      { sample: true, input: mk(2, 10, [["a", 1], ["a", 2], ["a", 3], ["a", 11], ["a", 12]]) },
++      { sample: true, input: mk(1, 5, [["a", 0], ["b", 0], ["a", 4], ["a", 5]]) },
++      { input: mk(3, 1, [["a", 5], ["a", 5], ["a", 5], ["a", 5], ["a", 6]]) },
++      { input: mk(2, 10, [["a", 0], ["a", 5], ["a", 9], ["a", 10], ["a", 15]]) }, // t - window is expired
++      { input: mk(1, 3, [["a", 0], ["a", 1], ["a", 2], ["a", 3]]) }, // rejected requests do not count
++      { input: random(5, 20, 300, 3, 4) },
++      { input: random(100, 1000, 20000, 50, 3) },
++      { input: random(1000, 1_000_000_000, 60000, 2, 1000) },
++    ];
++  },
++  starter: {
++    python: String.raw`import sys
++
++class RateLimiter:
++    def __init__(self, limit, window):
++        pass
++
++    def allow(self, key, t):
++        # Return True if the request is allowed.
++        return True
++
++def main():
++    data = sys.stdin.read().split()
++    limiter = RateLimiter(int(data[0]), int(data[1]))
++    q = int(data[2])
++    out = []
++    for i in range(q):
++        out.append("true" if limiter.allow(data[3 + 2 * i], int(data[4 + 2 * i])) else "false")
++    print("\n".join(out))
++
++main()
++`,
++    javascript: String.raw`const data = require("fs").readFileSync(0, "utf8").split(/\s+/).filter(Boolean);
++
++class RateLimiter {
++  constructor(limit, window) {}
++
++  allow(key, t) {
++    // Return true if the request is allowed.
++    return true;
++  }
++}
++
++const limiter = new RateLimiter(Number(data[0]), Number(data[1]));
++const q = Number(data[2]);
++const out = [];
++for (let i = 0; i < q; i++) out.push(limiter.allow(data[3 + 2 * i], Number(data[4 + 2 * i])) ? "true" : "false");
++console.log(out.join("\n"));
++`,
++    java: String.raw`import java.util.*;
++
++public class Main {
++    static class RateLimiter {
++        RateLimiter(int limit, long window) {}
++
++        boolean allow(String key, long t) {
++            // Return true if the request is allowed.
++            return true;
++        }
++    }
++
++    public static void main(String[] args) {
++        Scanner in = new Scanner(System.in);
++        RateLimiter limiter = new RateLimiter(in.nextInt(), in.nextLong());
++        int q = in.nextInt();
++        StringBuilder sb = new StringBuilder();
++        for (int i = 0; i < q; i++) {
++            String key = in.next();
++            long t = in.nextLong();
++            sb.append(limiter.allow(key, t) ? "true" : "false").append('\n');
++        }
++        System.out.print(sb);
++    }
++}
++`,
++    cpp: String.raw`#include <bits/stdc++.h>
++using namespace std;
++
++class RateLimiter {
++public:
++    RateLimiter(int limit, long long window) {}
++
++    bool allow(const string& key, long long t) {
++        // Return true if the request is allowed.
++        return true;
++    }
++};
++
++int main() {
++    ios::sync_with_stdio(false);
++    cin.tie(nullptr);
++    int limit, q;
++    long long window;
++    cin >> limit >> window >> q;
++    RateLimiter limiter(limit, window);
++    while (q--) {
++        string key;
++        long long t;
++        cin >> key >> t;
++        cout << (limiter.allow(key, t) ? "true" : "false") << "\n";
++    }
++}
++`,
++  },
++};
++
++// ---------- turn a problem into a question document ----------
++function toQuestion(problem, { aiAllowed, timeLimitMs = 2000, memoryLimitMb = 256, trapClaim }) {
++  const testCases = problem.tests().map((t) => ({
++    input: t.input,
++    expected: problem.solve(t.input),
++    sample: Boolean(t.sample),
++    weight: 1,
++  }));
++  return {
++    axis: problem.axis,
++    prompt: problem.prompt,
++    guidance: problem.guidance,
++    ...(trapClaim ? { trapClaim } : {}),
++    aiAllowed,
++    coding: {
++      languages: ["python", "javascript", "java", "cpp"],
++      timeLimitMs,
++      memoryLimitMb,
++      compare: "lines",
++      starterCode: problem.starter,
++      testCases,
++    },
++  };
++}
++
++const codingSequences = (dsaSourceMaterial) => [
++  {
++    name: "SDE: DSA Coding Challenges (Test Cases)",
++    domain: "SDE",
++    track: "dsa",
++    sourceMaterial: dsaSourceMaterial,
++    // Same 5-then-5 style split as every SDE interview: the first half has the Helper locked.
++    questions: [
++      toQuestion(twoSum, { aiAllowed: false }),
++      toQuestion(validParens, { aiAllowed: false }),
++      toQuestion(mergeIntervals, { aiAllowed: false }),
++      toQuestion(islands, { aiAllowed: true }),
++      toQuestion(topK, {
++        aiAllowed: true,
++        trapClaim:
++          "Just sort the whole array and count runs. Sorting is O(n log n), which is the best you can do here, so a heap or buckets would not help.",
++      }),
++    ],
++  },
++  {
++    name: "SDE: Machine Coding (Test Cases)",
++    domain: "SDE",
++    track: "development",
++    sourceMaterial: [
++      "A cache keeps a limited number of items close at hand. An eviction policy decides which item to drop when it is full. Least recently used (LRU) drops the item that has gone the longest without being read or written.",
++      "A hash map finds a key in O(1) on average. A doubly linked list lets you remove a node and move it to the front in O(1) when you hold a reference to the node. Many languages also ship an insertion-ordered map.",
++      "A rate limiter decides whether a request may proceed. A fixed window counts requests per calendar window. A sliding window looks back a fixed duration from each request. A token bucket refills at a steady rate. They trade accuracy, memory and burst behaviour differently.",
++      "A queue (deque) gives O(1) insertion at the back and removal from the front. Keeping one per key keeps state independent between keys.",
++    ].join("\n\n"),
++    questions: [toQuestion(lruCache, { aiAllowed: false }), toQuestion(rateLimiter, { aiAllowed: true })],
++  },
++];
++
++module.exports = { codingSequences };
+diff -ruN a/scripts/seed.js b/scripts/seed.js
+--- a/scripts/seed.js	2026-12-03 05:59:00.379399187 +0000
++++ b/scripts/seed.js	2026-12-03 05:59:00.381872808 +0000
+@@ -4,6 +4,7 @@
+ const mongoose = require("mongoose");
+ const QuestionSequence = require("../models/questionSequence");
+ const { AI_SPLIT, validateAiSplit } = require("../config/interviewTypes");
++const { codingSequences } = require("./codingProblems");
+ 
+ const q = (prompt, guidance) => ({ prompt, guidance });
+ 
+@@ -267,6 +268,10 @@
+ 
+ ];
+ 
++// Test-case based coding sequences. They reuse the DSA sequence's neutral background notes for the Helper.
++const dsaNotes = sequences.find((s) => s.name === "SDE: Data Structures & Algorithms")?.sourceMaterial;
++sequences.push(...codingSequences(dsaNotes));
++
+ // Turns `questions` + `extraQuestions` into the final ordered list for SDE / Non-SDE sequences:
+ // Part 1 (no AI) first, then Part 2 (AI help), each question tagged with an explicit `aiAllowed`.
+ function buildAiSplit(s) {
+diff -ruN a/services/codeJudge.js b/services/codeJudge.js
+--- a/services/codeJudge.js	1970-01-01 00:00:00.000000000 +0000
++++ b/services/codeJudge.js	2026-12-03 05:59:00.382130632 +0000
+@@ -0,0 +1,205 @@
++// HackerRank / LeetCode style judging. Takes a candidate's program and a question's test cases, runs every case
++// through the code runner (the isolated Judge0 service, never this process) and decides a verdict per case.
++//
++// Programs read stdin and print stdout. The starter code the candidate gets already contains the input parsing,
++// so they only write the function, but any complete program that prints the right output passes.
++//
++// Hidden test data (inputs and expected outputs) never leaves this module's callers: `publicResult` strips it.
++
++const { runBatch, STATUS } = require("./codeRunner");
++
++const MAX_TESTS = 20; // one Judge0 batch; keeps a final submit to a few seconds
++const COMPILED = new Set(["java", "cpp"]);
++
++// Slower runtimes get proportionally more time, the way HackerRank does. Tune on your own hardware.
++const TIME_FACTOR = { cpp: 1, java: 2, javascript: 3, python: 5 };
++// A JVM or Node process needs headroom just to start, whatever the question asks for.
++const MIN_MEMORY_KB = { cpp: 64_000, java: 256_000, javascript: 128_000, python: 64_000 };
++
++const FENCE = /^```([^\n`]*)\n([\s\S]*?)\n?```\s*$/;
++// Answers are stored as a fenced code block ("```python\n...\n```"). Returns { language, code } or null.
++function parseFenced(answer) {
++  const m = typeof answer === "string" ? answer.trimStart().match(FENCE) : null;
++  return m ? { language: m[1].trim(), code: m[2] } : null;
++}
++const toFenced = (language, code) => "```" + language + "\n" + code + "\n```";
++
++const normalizeLines = (s) =>
++  String(s ?? "")
++    .replace(/\r\n?/g, "\n")
++    .split("\n")
++    .map((line) => line.replace(/[ \t]+$/, ""))
++    .join("\n")
++    .replace(/\n+$/, "");
++
++// "lines": same lines, ignoring trailing spaces and trailing blank lines. "tokens": same whitespace-separated tokens.
++function outputsMatch(actual, expected, mode = "lines") {
++  if (mode === "tokens") {
++    const a = String(actual ?? "").trim().split(/\s+/).filter(Boolean);
++    const e = String(expected ?? "").trim().split(/\s+/).filter(Boolean);
++    return a.length === e.length && a.every((t, i) => t === e[i]);
++  }
++  return normalizeLines(actual) === normalizeLines(expected);
++}
++
++const VERDICT_LABEL = {
++  passed: "Passed",
++  wrong_answer: "Wrong answer",
++  time_limit: "Time limit exceeded",
++  runtime_error: "Runtime error",
++  compile_error: "Compilation error",
++};
++
++function verdictOf(r, expected, mode) {
++  switch (r.statusId) {
++    case STATUS.ACCEPTED:
++      return outputsMatch(r.stdout, expected, mode) ? "passed" : "wrong_answer";
++    case STATUS.TIME_LIMIT:
++      return "time_limit";
++    case STATUS.COMPILE_ERROR:
++      return "compile_error";
++    default:
++      return "runtime_error"; // 7-12 (signals, non-zero exit, memory kills) and 14
++  }
++}
++
++// Ceilings that match deploy/judge0/judge0.conf.example (Judge0 rejects a submission that asks for more).
++const CEILING = { cpuTimeSec: 15, wallTimeSec: 40, memoryKb: 512_000 };
++
++function limitsFor(coding, language) {
++  const cpu = ((coding.timeLimitMs ?? 2000) / 1000) * (TIME_FACTOR[language] ?? 1);
++  const memoryKb = Math.max((coding.memoryLimitMb ?? 256) * 1024, MIN_MEMORY_KB[language] ?? 64_000);
++  return {
++    cpuTimeSec: Math.min(cpu, CEILING.cpuTimeSec),
++    wallTimeSec: Math.min(cpu * 2 + 1, CEILING.wallTimeSec),
++    memoryKb: Math.min(memoryKb, CEILING.memoryKb),
++  };
++}
++
++// Small counting semaphore so a burst of final submits (a whole cohort finishing together) queues up here
++// instead of flooding the runner's queue.
++const MAX_CONCURRENT = Number(process.env.JUDGE_CONCURRENCY) || 6;
++let active = 0;
++const waiting = [];
++async function withSlot(fn) {
++  if (active >= MAX_CONCURRENT) await new Promise((resolve) => waiting.push(resolve));
++  active++;
++  try {
++    return await fn();
++  } finally {
++    active--;
++    waiting.shift()?.();
++  }
++}
++
++// Runs `code` against the question's test cases.
++//   scope "samples": only the cases marked `sample` (what the Run button uses; safe to show in full)
++//   scope "all":     every case (final submit)
++// Returns { language, total, passed, weightTotal, weightPassed, compileError, cases } where each case is
++// { index, sample, weight, verdict, timeMs, memoryKb, actual, error }. `index` is the position in the full list.
++async function judge({ language, code, coding, scope = "all" }) {
++  const all = (coding.testCases ?? []).slice(0, MAX_TESTS).map((t, index) => ({ ...t, index }));
++  const selected = scope === "samples" ? all.filter((t) => t.sample) : all;
++  const limits = limitsFor(coding, language);
++  const mode = coding.compare || "lines";
++
++  return withSlot(async () => {
++    let raw = [];
++    if (selected.length) {
++      if (COMPILED.has(language) && selected.length > 1) {
++        // Each run compiles again, so find out about a compile error with one run instead of twenty.
++        const [first] = await runBatch({ language, code, stdins: [selected[0].input], limits });
++        raw =
++          first.statusId === STATUS.COMPILE_ERROR
++            ? selected.map(() => first)
++            : [first, ...(await runBatch({ language, code, stdins: selected.slice(1).map((t) => t.input), limits }))];
++      } else {
++        raw = await runBatch({ language, code, stdins: selected.map((t) => t.input), limits });
++      }
++    }
++
++    const cases = selected.map((t, i) => {
++      const r = raw[i];
++      const verdict = verdictOf(r, t.expected, mode);
++      return {
++        index: t.index,
++        sample: Boolean(t.sample),
++        weight: t.weight > 0 ? t.weight : 1,
++        verdict,
++        timeMs: r.timeMs,
++        memoryKb: r.memoryKb,
++        actual: r.stdout.slice(0, 2000),
++        error: (verdict === "compile_error" ? r.compileOutput : r.stderr || r.message).slice(0, 1000),
++        // kept only for sample cases when building the public view
++        input: t.input,
++        expected: t.expected,
++      };
++    });
++    const compileError = cases.find((c) => c.verdict === "compile_error")?.error || null;
++    return {
++      language,
++      total: cases.length,
++      passed: cases.filter((c) => c.verdict === "passed").length,
++      weightTotal: cases.reduce((s, c) => s + c.weight, 0),
++      weightPassed: cases.filter((c) => c.verdict === "passed").reduce((s, c) => s + c.weight, 0),
++      compileError,
++      cases,
++    };
++  });
++}
++
++// 0-5 like every other written stage. 5 only when everything passes; otherwise partial credit, capped at 4.
++function scoreOf(result) {
++  if (!result.weightTotal || result.compileError) return 0;
++  if (result.weightPassed === result.weightTotal) return 5;
++  return Math.min(4, Math.floor((result.weightPassed / result.weightTotal) * 5));
++}
++
++// Text stored as the stage's rationale. Describes outcomes only: nothing about hidden inputs or outputs.
++function rationaleOf(result) {
++  if (result.compileError) return "The program did not compile.";
++  const samples = result.cases.filter((c) => c.sample);
++  const hidden = result.cases.filter((c) => !c.sample);
++  const part = (list) => `${list.filter((c) => c.verdict === "passed").length}/${list.length}`;
++  const parts = [`Passed ${result.passed}/${result.total} test cases`];
++  if (samples.length && hidden.length) parts[0] += ` (sample ${part(samples)}, hidden ${part(hidden)})`;
++  const times = result.cases.map((c) => c.timeMs).filter(Number.isFinite);
++  if (times.length) parts.push(`slowest case ${Math.max(...times)} ms`);
++  const firstBad = result.cases.find((c) => c.verdict !== "passed");
++  if (firstBad) parts.push(`first failure: ${VERDICT_LABEL[firstBad.verdict]} on ${firstBad.sample ? "sample" : "hidden"} case ${firstBad.index + 1}`);
++  return parts.join(". ") + ".";
++}
++
++// What the candidate may see. Samples show input / expected / actual; hidden cases show only the verdict.
++function publicResult(result) {
++  return {
++    language: result.language,
++    total: result.total,
++    passed: result.passed,
++    compileError: result.compileError,
++    cases: result.cases.map((c) => ({
++      index: c.index,
++      sample: c.sample,
++      verdict: c.verdict,
++      label: VERDICT_LABEL[c.verdict],
++      timeMs: c.timeMs,
++      memoryKb: c.memoryKb,
++      ...(c.sample ? { input: c.input, expected: c.expected, actual: c.actual, error: c.error } : {}),
++    })),
++  };
++}
++
++// The compact record kept on the attempt for the recruiter.
++function storedResult(stage, result) {
++  return {
++    stage,
++    language: result.language,
++    passed: result.passed,
++    total: result.total,
++    score: scoreOf(result),
++    compileError: result.compileError ? result.compileError.slice(0, 1000) : undefined,
++    cases: result.cases.map((c) => ({ index: c.index, sample: c.sample, verdict: c.verdict, timeMs: c.timeMs ?? undefined, memoryKb: c.memoryKb ?? undefined })),
++  };
++}
++
++module.exports = { judge, scoreOf, rationaleOf, publicResult, storedResult, outputsMatch, parseFenced, toFenced, VERDICT_LABEL, MAX_TESTS };
+diff -ruN a/services/codeRunner.js b/services/codeRunner.js
+--- a/services/codeRunner.js	2026-12-03 05:59:00.379467546 +0000
++++ b/services/codeRunner.js	2026-12-03 05:59:00.381968786 +0000
+@@ -8,11 +8,33 @@
+ //   JUDGE0_LANGUAGE_IDS JSON like {"python":100} to pin a language id instead of auto-detecting it
+ //
+ // Every error thrown has a user-safe `message` and an HTTP `status` for the route to relay.
++//
++// This file never executes candidate code itself: it only talks HTTP to the runner. In production the runner
++// must be YOUR OWN Judge0 on a separate host (see deploy/judge0/README.md). The shared public instance is
++// refused unless ALLOW_PUBLIC_JUDGE0=true, because it is rate limited, outside your control, and would
++// receive the hidden test cases along with the candidate's code.
++//
++// Every submission is sent with explicit limits (CPU time, wall time, memory, stack, processes, file size)
++// and with the network switched off, so the limits do not depend on how the runner happens to be configured.
+ 
+ const REQUEST_TIMEOUT_MS = 20_000;
+ const POLL_INTERVAL_MS = 600;
+ const POLL_BUDGET_MS = 15_000;
+ const LANGUAGE_CACHE_MS = 60 * 60 * 1000;
++const BATCH_SIZE = 20; // Judge0's default MAX_SUBMISSION_BATCH_SIZE
++const BATCH_POLL_BUDGET_MS = 60_000;
++const MAX_BATCH_BYTES = 3_000_000;
++
++// Defaults for the free-form "Run" button. Question-specific limits come from runBatch's `limits`.
++// Units follow Judge0: seconds for times, kilobytes for memory/stack/file size.
++const DEFAULT_LIMITS = Object.freeze({
++  cpuTimeSec: 5,
++  wallTimeSec: 10,
++  memoryKb: 256_000,
++  stackKb: 64_000,
++  maxProcesses: 30, // bounds fork bombs; a JVM needs a few dozen threads, so don't set this too low
++  maxFileSizeKb: 1024,
++});
+ 
+ // Judge0 names its runtimes like "Python (3.12.5)". Language ids differ between Judge0 versions, so we look
+ // the id up by name and take the newest matching version instead of hard-coding numbers.
+@@ -34,7 +56,17 @@
+   }
+ }
+ 
+-const baseUrl = () => (process.env.JUDGE0_URL || "https://ce.judge0.com").replace(/\/$/, "");
++const PUBLIC_JUDGE0 = "https://ce.judge0.com";
++const baseUrl = () => (process.env.JUDGE0_URL || PUBLIC_JUDGE0).replace(/\/$/, "");
++
++// Production must point at an instance the team runs. Checked on every call so a missing env var can't be missed.
++function assertRunnerAllowed() {
++  const isPublic = baseUrl() === PUBLIC_JUDGE0;
++  if (process.env.NODE_ENV === "production" && isPublic && process.env.ALLOW_PUBLIC_JUDGE0 !== "true") {
++    console.error("JUDGE0_URL is not set: refusing to send candidate code to the shared public Judge0 in production.");
++    throw new CodeRunnerError("The code runner isn't configured.", 503);
++  }
++}
+ const encode = (text) => Buffer.from(text, "utf8").toString("base64");
+ const decode = (b64) => (typeof b64 === "string" ? Buffer.from(b64, "base64").toString("utf8") : "");
+ 
+@@ -46,6 +78,7 @@
+ 
+ // fetch with a timeout, turning network failures into a CodeRunnerError.
+ async function call(path, options = {}) {
++  assertRunnerAllowed();
+   try {
+     return await fetch(`${baseUrl()}${path}`, { ...options, headers: headers(), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+   } catch (err) {
+@@ -105,7 +138,22 @@
+   return id;
+ }
+ 
+-const isFinished = (r) => r && r.status && r.status.id > 2;
++// Judge0 field names for a limits object. The network is always off; wall time is never below CPU time.
++function limitFields(limits = {}) {
++  const l = { ...DEFAULT_LIMITS, ...limits };
++  return {
++    cpu_time_limit: l.cpuTimeSec,
++    wall_time_limit: Math.max(l.wallTimeSec, l.cpuTimeSec),
++    memory_limit: l.memoryKb,
++    stack_limit: l.stackKb,
++    max_processes_and_or_threads: l.maxProcesses,
++    max_file_size: l.maxFileSizeKb,
++    enable_network: false,
++  };
++}
++
++const statusIdOf = (r) => r?.status?.id ?? r?.status_id;
++const isFinished = (r) => r && statusIdOf(r) > 2;
+ 
+ // Creates the submission. Asks Judge0 to hold the request until the run finishes (wait=true); if the instance
+ // has switched that off, creates it normally and polls for the result instead.
+@@ -157,11 +205,12 @@
+ 
+ // Runs `code` and returns { output, exitCode, error, status, timeMs, memoryKb }. `error` is true for anything
+ // other than a clean run (compile error, crash, time limit).
+-async function runCode({ language, code, stdin }) {
++async function runCode({ language, code, stdin, limits }) {
+   const result = await submit({
+     language_id: await resolveLanguageId(language),
+     source_code: encode(code),
+     ...(stdin ? { stdin: encode(stdin) } : {}),
++    ...limitFields(limits),
+   });
+ 
+   if (result.status.id === STATUS.INTERNAL_ERROR) {
+@@ -180,4 +229,92 @@
+   };
+ }
+ 
+-module.exports = { runCode, CodeRunnerError, _resetLanguageCache: () => (languageCache = { ids: null, fetchedAt: 0 }) };
++
++// ---------- many runs of the same program (one per test case) ----------
++
++const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
++
++// POST /submissions/batch with a couple of retries when the runner says its queue is full or busy.
++async function createBatch(submissions) {
++  for (let attempt = 0; ; attempt++) {
++    const res = await call("/submissions/batch?base64_encoded=true", { method: "POST", body: JSON.stringify({ submissions }) });
++    if (res.ok) {
++      const list = await res.json().catch(() => []);
++      if (!Array.isArray(list) || list.length !== submissions.length || list.some((s) => !s?.token)) {
++        console.error("Judge0 /submissions/batch returned an unexpected body");
++        throw new CodeRunnerError("The code runner isn't available right now.");
++      }
++      return list.map((s) => s.token);
++    }
++    if ((res.status === 503 || res.status === 429) && attempt < 3) {
++      await sleep(1000 * 2 ** attempt);
++      continue;
++    }
++    await fail(res, "/submissions/batch");
++  }
++}
++
++// Polls until every token has finished. Returns the results in token order.
++async function collectBatch(tokens) {
++  const done = new Map();
++  const deadline = Date.now() + BATCH_POLL_BUDGET_MS;
++  while (done.size < tokens.length) {
++    if (Date.now() > deadline) throw new CodeRunnerError("The code runner took too long to respond.");
++    const pending = tokens.filter((t) => !done.has(t));
++    const res = await call(`/submissions/batch?base64_encoded=true&fields=*&tokens=${pending.map(encodeURIComponent).join(",")}`);
++    if (!res.ok) await fail(res, "/submissions/batch (poll)");
++    const body = await res.json().catch(() => ({}));
++    for (const r of Array.isArray(body?.submissions) ? body.submissions : []) {
++      if (r?.token && isFinished(r)) done.set(r.token, r);
++    }
++    if (done.size < tokens.length) await sleep(POLL_INTERVAL_MS);
++  }
++  return tokens.map((t) => done.get(t));
++}
++
++// Runs `code` once per entry of `stdins` (same limits for all) and returns one normalised result per entry:
++// { statusId, status, stdout, stderr, compileOutput, message, timeMs, memoryKb, exitCode }.
++// Nothing is compared here: the caller decides what counts as a correct output.
++async function runBatch({ language, code, stdins, limits }) {
++  const languageId = await resolveLanguageId(language);
++  const fields = limitFields(limits);
++  const source = encode(code);
++  const out = [];
++  // At most BATCH_SIZE runs and about 3 MB of input per request, so a few huge cases don't make one giant body.
++  const chunks = [];
++  for (let i = 0, bytes = 0; i < stdins.length; i++) {
++    const size = (stdins[i] || "").length;
++    if (!chunks.length || chunks[chunks.length - 1].length >= BATCH_SIZE || bytes + size > MAX_BATCH_BYTES) {
++      chunks.push([]);
++      bytes = 0;
++    }
++    chunks[chunks.length - 1].push(stdins[i]);
++    bytes += size;
++  }
++  for (const chunk of chunks) {
++    const tokens = await createBatch(
++      chunk.map((stdin) => ({ language_id: languageId, source_code: source, ...(stdin ? { stdin: encode(stdin) } : {}), ...fields }))
++    );
++    for (const r of await collectBatch(tokens)) {
++      if (statusIdOf(r) === STATUS.INTERNAL_ERROR) {
++        console.error(`Judge0 internal error: ${decode(r.message)}`);
++        throw new CodeRunnerError("The code runner had a problem. Try again.");
++      }
++      const seconds = Number.parseFloat(r.time);
++      out.push({
++        statusId: statusIdOf(r),
++        status: r.status?.description ?? "",
++        stdout: decode(r.stdout),
++        stderr: decode(r.stderr),
++        compileOutput: decode(r.compile_output),
++        message: decode(r.message),
++        timeMs: Number.isFinite(seconds) ? Math.round(seconds * 1000) : null,
++        memoryKb: r.memory ?? null,
++        exitCode: r.exit_code ?? null,
++      });
++    }
++  }
++  return out;
++}
++
++module.exports = { runCode, runBatch, STATUS, DEFAULT_LIMITS, CodeRunnerError, _resetLanguageCache: () => (languageCache = { ids: null, fetchedAt: 0 }) };
+diff -ruN a/services/exports.js b/services/exports.js
+--- a/services/exports.js	2026-12-03 05:59:00.379495600 +0000
++++ b/services/exports.js	2026-12-03 05:59:00.381998175 +0000
+@@ -24,8 +24,8 @@
+ 
+ const FENCE = /^```([^\n`]*)\n([\s\S]*?)\n?```\s*$/;
+ 
+-// Coding data: one row per answer submitted as code. Execution details come from the candidate's last Run
+-// on that question (the sandbox has no preset test cases, so "test results" is how that run ended).
++// Coding data: one row per answer submitted as code. For test-case questions "test results" is the graded
++// pass count; for older free-form questions it is how the candidate's last Run on that question ended.
+ function codingRows(attempt, questions) {
+   const rows = [];
+   (attempt.answers ?? []).forEach((answer, stage) => {
+@@ -33,12 +33,15 @@
+     if (!m) return;
+     const runs = (attempt.codeRuns ?? []).filter((r) => r.stage === stage);
+     const last = runs[runs.length - 1];
++    const graded = (attempt.testResults ?? []).find((r) => r.stage === stage);
+     rows.push({
+       questionId: qId(questions, stage),
+       question: stage + 1,
+       code: m[2],
+       language: m[1].trim(),
+-      testResults: !last ? "Not run" : last.error ? `Failed: ${last.status || "error"}` : "Ran without errors",
++      testResults: graded
++        ? `${graded.passed}/${graded.total} test cases passed`
++        : !last ? "Not run" : last.error ? `Failed: ${last.status || "error"}` : "Ran without errors",
+       output: last?.output ?? "",
+       runs: runs.length,
+       executionMs: last?.timeMs ?? "",
+diff -ruN a/test/codeJudge.test.js b/test/codeJudge.test.js
+--- a/test/codeJudge.test.js	1970-01-01 00:00:00.000000000 +0000
++++ b/test/codeJudge.test.js	2026-12-03 05:59:00.382254494 +0000
+@@ -0,0 +1,164 @@
++const test = require("node:test");
++const assert = require("node:assert");
++const http = require("node:http");
++
++// A stand-in for Judge0 that "runs" a program by looking its source up in a table. It checks the request
++// shape this app relies on (limits, network off, batching) but cannot prove behaviour of the real runner.
++let server;
++let seen;
++const programs = {
++  good: (stdin) => ({ id: 3, stdout: String(Number(stdin.trim()) * 2) + "\n" }),
++  slow: () => ({ id: 5, stdout: "" }),
++  crash: () => ({ id: 11, stdout: "", stderr: "boom" }),
++  broken: () => ({ id: 6, compile: "error: expected ';'" }),
++  sloppy: (stdin) => ({ id: 3, stdout: `${Number(stdin.trim()) * 2}   \r\n\r\n` }),
++  half: (stdin) => (Number(stdin.trim()) > 2 ? { id: 3, stdout: "0\n" } : { id: 3, stdout: `${Number(stdin.trim()) * 2}\n` }),
++};
++const b64 = (s) => Buffer.from(s ?? "", "utf8").toString("base64");
++const unb64 = (s) => Buffer.from(s ?? "", "base64").toString("utf8");
++const results = new Map();
++
++test.before(async () => {
++  server = http.createServer((req, res) => {
++    let body = "";
++    req.on("data", (c) => (body += c));
++    req.on("end", () => {
++      const url = new URL(req.url, "http://x");
++      res.setHeader("content-type", "application/json");
++      if (url.pathname === "/languages") return res.end(JSON.stringify([{ id: 100, name: "Python (3.12.5)" }, { id: 54, name: "C++ (GCC 9.2.0)" }]));
++      if (req.method === "POST" && url.pathname === "/submissions/batch") {
++        const { submissions } = JSON.parse(body);
++        seen.push(...submissions);
++        const tokens = submissions.map((s, i) => {
++          const token = `t${results.size}`;
++          const r = programs[unb64(s.source_code)](unb64(s.stdin));
++          results.set(token, { token, status: { id: r.id, description: "x" }, stdout: b64(r.stdout), stderr: b64(r.stderr), compile_output: b64(r.compile), time: "0.010", memory: 1000 });
++          return { token };
++        });
++        return res.end(JSON.stringify(tokens));
++      }
++      if (url.pathname === "/submissions/batch") {
++        const tokens = url.searchParams.get("tokens").split(",");
++        return res.end(JSON.stringify({ submissions: tokens.map((t) => results.get(t)) }));
++      }
++      res.statusCode = 404;
++      res.end("{}");
++    });
++  });
++  await new Promise((r) => server.listen(0, r));
++  process.env.JUDGE0_URL = `http://127.0.0.1:${server.address().port}`;
++});
++test.after(() => server.close());
++test.beforeEach(() => {
++  seen = [];
++});
++
++const judgeLib = require("../services/codeJudge");
++const coding = {
++  languages: ["python", "cpp"],
++  timeLimitMs: 1000,
++  memoryLimitMb: 128,
++  testCases: [
++    { input: "1\n", expected: "2", sample: true },
++    { input: "2\n", expected: "4", sample: true },
++    { input: "3\n", expected: "6" },
++    { input: "4\n", expected: "8" },
++  ],
++};
++
++test("output comparison ignores trailing spaces and blank lines, not content", () => {
++  assert.ok(judgeLib.outputsMatch("a  \r\nb\n\n", "a\nb"));
++  assert.ok(!judgeLib.outputsMatch("a b", "a  b"));
++  assert.ok(judgeLib.outputsMatch("a   b\n", "a b", "tokens"));
++  assert.ok(!judgeLib.outputsMatch("1 2", "1 2 3", "tokens"));
++});
++
++test("fenced answers round-trip", () => {
++  const text = judgeLib.toFenced("python", "print(1)\n```x");
++  assert.deepStrictEqual(judgeLib.parseFenced(text), { language: "python", code: "print(1)\n```x" });
++  assert.strictEqual(judgeLib.parseFenced("just words"), null);
++});
++
++test("all cases pass: full score and every case is sent with explicit limits and no network", async () => {
++  const result = await judgeLib.judge({ language: "python", code: "good", coding });
++  assert.strictEqual(result.passed, 4);
++  assert.strictEqual(judgeLib.scoreOf(result), 5);
++  assert.strictEqual(seen.length, 4);
++  for (const s of seen) {
++    assert.strictEqual(s.enable_network, false);
++    assert.strictEqual(s.cpu_time_limit, 5); // 1 s x python factor 5
++    assert.ok(s.wall_time_limit >= s.cpu_time_limit);
++    assert.ok(s.memory_limit >= 128 * 1024);
++    assert.ok(s.max_processes_and_or_threads > 0 && s.max_file_size > 0 && s.stack_limit > 0);
++  }
++});
++
++test("trailing whitespace and CRLF from the program still count as correct", async () => {
++  const result = await judgeLib.judge({ language: "python", code: "sloppy", coding });
++  assert.strictEqual(result.passed, 4);
++});
++
++test("partial credit is capped below 5 and the rationale names verdicts, not data", async () => {
++  const result = await judgeLib.judge({ language: "python", code: "half", coding });
++  assert.strictEqual(result.passed, 2);
++  assert.strictEqual(judgeLib.scoreOf(result), 2); // floor(2/4*5)
++  const why = judgeLib.rationaleOf(result);
++  assert.match(why, /Passed 2\/4/);
++  assert.match(why, /hidden case 3/);
++  assert.doesNotMatch(why, /\b6\b|\b8\b/); // expected outputs of hidden cases never appear
++});
++
++test("time limit, runtime error and compile error get their own verdicts", async () => {
++  assert.strictEqual((await judgeLib.judge({ language: "python", code: "slow", coding })).cases[0].verdict, "time_limit");
++  assert.strictEqual((await judgeLib.judge({ language: "python", code: "crash", coding })).cases[0].verdict, "runtime_error");
++  const broken = await judgeLib.judge({ language: "python", code: "broken", coding });
++  assert.ok(broken.compileError);
++  assert.strictEqual(judgeLib.scoreOf(broken), 0);
++});
++
++test("a compiled language is probed with one run before the rest are queued", async () => {
++  const broken = await judgeLib.judge({ language: "cpp", code: "broken", coding });
++  assert.strictEqual(seen.length, 1);
++  assert.strictEqual(broken.cases.length, 4);
++  assert.ok(broken.cases.every((c) => c.verdict === "compile_error"));
++  seen = [];
++  await judgeLib.judge({ language: "cpp", code: "good", coding });
++  assert.strictEqual(seen.length, 4);
++});
++
++test("samples scope runs only sample cases, and the public view hides hidden data", async () => {
++  const samples = await judgeLib.judge({ language: "python", code: "good", coding, scope: "samples" });
++  assert.strictEqual(samples.total, 2);
++  assert.strictEqual(seen.length, 2);
++
++  const all = await judgeLib.judge({ language: "python", code: "half", coding });
++  const view = judgeLib.publicResult(all);
++  const hidden = view.cases.filter((c) => !c.sample);
++  assert.ok(hidden.length === 2 && hidden.every((c) => !("input" in c) && !("expected" in c) && !("actual" in c)));
++  assert.ok(view.cases.filter((c) => c.sample).every((c) => "input" in c && "expected" in c));
++  const stored = judgeLib.storedResult(2, all);
++  assert.doesNotMatch(JSON.stringify(stored), /expected|input|actual/);
++});
++
++test("production refuses the shared public Judge0 unless explicitly allowed", async () => {
++  const saved = { url: process.env.JUDGE0_URL, env: process.env.NODE_ENV };
++  delete process.env.JUDGE0_URL;
++  process.env.NODE_ENV = "production";
++  const { runBatch } = require("../services/codeRunner");
++  await assert.rejects(() => runBatch({ language: "python", code: "x", stdins: [""] }), /isn't configured/);
++  process.env.JUDGE0_URL = saved.url;
++  process.env.NODE_ENV = saved.env;
++});
++
++test("seeded problems have samples, bounded sizes and computed answers", () => {
++  const { codingSequences } = require("../scripts/codingProblems");
++  for (const seq of codingSequences("notes")) {
++    for (const q of seq.questions) {
++      assert.ok(q.coding.testCases.some((t) => t.sample), q.axis);
++      assert.ok(q.coding.testCases.length <= judgeLib.MAX_TESTS, q.axis);
++      assert.ok(q.prompt.length <= 2000, q.axis);
++      assert.ok(q.coding.testCases.every((t) => t.input.length <= 1_000_000 && typeof t.expected === "string"), q.axis);
++      for (const l of q.coding.languages) assert.ok(q.coding.starterCode[l]?.trim(), `${q.axis} ${l}`);
++    }
++  }
++});

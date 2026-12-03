@@ -8,7 +8,6 @@
     "dev": "nodemon server.js",
     "merge-profiles": "node scripts/mergeProfilesIntoUsers.js",
     "seed": "node scripts/seed.js",
-    "seed:interviews": "node scripts/seedInterviews.js",
     "audit": "node scripts/auditAssessments.js",
     "test": "node --test"
   },

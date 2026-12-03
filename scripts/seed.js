@@ -4,6 +4,7 @@ require("dotenv").config();
 const mongoose = require("mongoose");
 const QuestionSequence = require("../models/questionSequence");
 const { AI_SPLIT, validateAiSplit } = require("../config/interviewTypes");
+const { codingSequences } = require("./codingProblems");
 
 const q = (prompt, guidance) => ({ prompt, guidance });
 
@@ -266,6 +267,10 @@ const sequences = [
   },
 
 ];
+
+// Test-case based coding sequences. They reuse the DSA sequence's neutral background notes for the Helper.
+const dsaNotes = sequences.find((s) => s.name === "SDE: Data Structures & Algorithms")?.sourceMaterial;
+sequences.push(...codingSequences(dsaNotes));
 
 // Turns `questions` + `extraQuestions` into the final ordered list for SDE / Non-SDE sequences:
 // Part 1 (no AI) first, then Part 2 (AI help), each question tagged with an explicit `aiAllowed`.

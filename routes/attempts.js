@@ -1,6 +1,6 @@
 const express = require("express");
 const rateLimit = require("express-rate-limit");
-const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runTests, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
+const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runSampleTests, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
 const { requireAuth, requireRole } = require("../middleware/auth");
 
 const router = express.Router();
@@ -24,6 +24,16 @@ const helperLimiter = rateLimit({
   message: { error: "You're asking the Helper too quickly. Wait a moment." },
 });
 
+// Each press of Run on a coding stage is a few runs on the code runner, so cap them per candidate.
+const testRunLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 12,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user._id),
+  message: { error: "You're running tests too quickly. Wait a moment." },
+});
+
 // Generous cap: tab switches and clipboard use can be frequent, but this stops log flooding.
 const proctorLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -39,8 +49,8 @@ router.post("/join", joinLimiter, joinAssessment);
 router.post("/:id/helper", helperLimiter, askHelperHint);
 router.post("/:id/lock", lockHelper);
 router.post("/:id/answers", saveAnswer);
+router.post("/:id/run-tests", testRunLimiter, runSampleTests);
 router.post("/:id/skip", skipQuestion);
-router.post("/:id/run-tests", rateLimit({ windowMs: 60_000, limit: 15, standardHeaders: true, legacyHeaders: false, keyGenerator: (req) => String(req.user._id), message: { error: "You're running tests too quickly. Wait a moment." } }), runTests);
 router.post("/:id/submit", submitAttempt);
 router.post("/:id/proctor", proctorLimiter, logProctorEvent);
 

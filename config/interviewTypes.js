@@ -20,6 +20,8 @@ const INTERVIEW_TYPES = CREATABLE_TYPES;
 const isInterviewType = (value) => typeof value === "string" && CREATABLE_TYPES.includes(value);
 const APTITUDE_DOMAIN = "Aptitude";
 const MAX_APTITUDE_QUESTIONS = 30;
+const isCodingQuestion = (q) => Array.isArray(q?.coding?.testCases) && q.coding.testCases.length > 0;
+const MAX_CODING_CHARS = 10_000;
 const isMultipleChoice = (q) => Array.isArray(q?.options) && q.options.length > 0;
 // 1 point for a multiple-choice question, 5 for a written one.
 const maxScoreFor = (questions) => questions.reduce((sum, q) => sum + (isMultipleChoice(q) ? 1 : 5), 0);
@@ -122,6 +124,6 @@ function validateQuestionOverrides(input, total = AI_SPLIT.total) {
 const sectionFor = (index, noAi = AI_SPLIT.noAi) => (index < noAi ? "no-ai" : "ai");
 
 module.exports = {
-  INTERVIEW_TYPES, CREATABLE_TYPES, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice, maxScoreFor, sectionOf, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
+  INTERVIEW_TYPES, CREATABLE_TYPES, isCodingQuestion, MAX_CODING_CHARS, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice, maxScoreFor, sectionOf, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
   AI_SPLIT, MAX_QUESTIONS, splitFor, noAiCount, buildSlots, validateSlots, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
 };

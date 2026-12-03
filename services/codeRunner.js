@@ -8,11 +8,33 @@
 //   JUDGE0_LANGUAGE_IDS JSON like {"python":100} to pin a language id instead of auto-detecting it
 //
 // Every error thrown has a user-safe `message` and an HTTP `status` for the route to relay.
+//
+// This file never executes candidate code itself: it only talks HTTP to the runner. In production the runner
+// must be YOUR OWN Judge0 on a separate host (see deploy/judge0/README.md). The shared public instance is
+// refused unless ALLOW_PUBLIC_JUDGE0=true, because it is rate limited, outside your control, and would
+// receive the hidden test cases along with the candidate's code.
+//
+// Every submission is sent with explicit limits (CPU time, wall time, memory, stack, processes, file size)
+// and with the network switched off, so the limits do not depend on how the runner happens to be configured.
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const POLL_INTERVAL_MS = 600;
 const POLL_BUDGET_MS = 15_000;
 const LANGUAGE_CACHE_MS = 60 * 60 * 1000;
+const BATCH_SIZE = 20; // Judge0's default MAX_SUBMISSION_BATCH_SIZE
+const BATCH_POLL_BUDGET_MS = 60_000;
+const MAX_BATCH_BYTES = 3_000_000;
+
+// Defaults for the free-form "Run" button. Question-specific limits come from runBatch's `limits`.
+// Units follow Judge0: seconds for times, kilobytes for memory/stack/file size.
+const DEFAULT_LIMITS = Object.freeze({
+  cpuTimeSec: 5,
+  wallTimeSec: 10,
+  memoryKb: 256_000,
+  stackKb: 64_000,
+  maxProcesses: 30, // bounds fork bombs; a JVM needs a few dozen threads, so don't set this too low
+  maxFileSizeKb: 1024,
+});
 
 // Judge0 names its runtimes like "Python (3.12.5)". Language ids differ between Judge0 versions, so we look
 // the id up by name and take the newest matching version instead of hard-coding numbers.
@@ -25,7 +47,7 @@ const LANGUAGE_NAMES = {
 
 // Judge0 status ids: 1 queued, 2 running, 3 accepted (ran fine), 5 time limit, 6 compile error,
 // 7-12 runtime errors, 13 internal error, 14 exec format error.
-const STATUS = { ACCEPTED: 3, WRONG_ANSWER: 4, TIME_LIMIT: 5, COMPILE_ERROR: 6, INTERNAL_ERROR: 13 };
+const STATUS = { ACCEPTED: 3, TIME_LIMIT: 5, COMPILE_ERROR: 6, INTERNAL_ERROR: 13 };
 
 class CodeRunnerError extends Error {
   constructor(message, status = 502) {
@@ -34,7 +56,17 @@ class CodeRunnerError extends Error {
   }
 }
 
-const baseUrl = () => (process.env.JUDGE0_URL || "https://ce.judge0.com").replace(/\/$/, "");
+const PUBLIC_JUDGE0 = "https://ce.judge0.com";
+const baseUrl = () => (process.env.JUDGE0_URL || PUBLIC_JUDGE0).replace(/\/$/, "");
+
+// Production must point at an instance the team runs. Checked on every call so a missing env var can't be missed.
+function assertRunnerAllowed() {
+  const isPublic = baseUrl() === PUBLIC_JUDGE0;
+  if (process.env.NODE_ENV === "production" && isPublic && process.env.ALLOW_PUBLIC_JUDGE0 !== "true") {
+    console.error("JUDGE0_URL is not set: refusing to send candidate code to the shared public Judge0 in production.");
+    throw new CodeRunnerError("The code runner isn't configured.", 503);
+  }
+}
 const encode = (text) => Buffer.from(text, "utf8").toString("base64");
 const decode = (b64) => (typeof b64 === "string" ? Buffer.from(b64, "base64").toString("utf8") : "");
 
@@ -46,6 +78,7 @@ function headers() {
 
 // fetch with a timeout, turning network failures into a CodeRunnerError.
 async function call(path, options = {}) {
+  assertRunnerAllowed();
   try {
     return await fetch(`${baseUrl()}${path}`, { ...options, headers: headers(), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
@@ -105,7 +138,22 @@ async function resolveLanguageId(language) {
   return id;
 }
 
-const isFinished = (r) => r && r.status && r.status.id > 2;
+// Judge0 field names for a limits object. The network is always off; wall time is never below CPU time.
+function limitFields(limits = {}) {
+  const l = { ...DEFAULT_LIMITS, ...limits };
+  return {
+    cpu_time_limit: l.cpuTimeSec,
+    wall_time_limit: Math.max(l.wallTimeSec, l.cpuTimeSec),
+    memory_limit: l.memoryKb,
+    stack_limit: l.stackKb,
+    max_processes_and_or_threads: l.maxProcesses,
+    max_file_size: l.maxFileSizeKb,
+    enable_network: false,
+  };
+}
+
+const statusIdOf = (r) => r?.status?.id ?? r?.status_id;
+const isFinished = (r) => r && statusIdOf(r) > 2;
 
 // Creates the submission. Asks Judge0 to hold the request until the run finishes (wait=true); if the instance
 // has switched that off, creates it normally and polls for the result instead.
@@ -157,18 +205,12 @@ function buildOutput(r) {
 
 // Runs `code` and returns { output, exitCode, error, status, timeMs, memoryKb }. `error` is true for anything
 // other than a clean run (compile error, crash, time limit).
-async function runCode({ language, code, stdin, expected, limits = {} }) {
+async function runCode({ language, code, stdin, limits }) {
   const result = await submit({
     language_id: await resolveLanguageId(language),
     source_code: encode(code),
     ...(stdin ? { stdin: encode(stdin) } : {}),
-    ...(expected !== undefined ? { expected_output: encode(expected) } : {}),
-    // Judge0 enforces these in its own sandbox (isolate): CPU/wall time in seconds, memory and file size in KB.
-    // Network and filesystem access are off by default on Judge0 and are left that way.
-    ...(limits.timeMs ? { cpu_time_limit: limits.timeMs / 1000, wall_time_limit: (limits.timeMs / 1000) * 2 + 1 } : {}),
-    ...(limits.memoryKb ? { memory_limit: limits.memoryKb } : {}),
-    max_file_size: 1024,
-    max_processes_and_or_threads: 30,
+    ...limitFields(limits),
   });
 
   if (result.status.id === STATUS.INTERNAL_ERROR) {
@@ -182,11 +224,97 @@ async function runCode({ language, code, stdin, expected, limits = {} }) {
     exitCode: result.exit_code ?? null,
     error: result.status.id !== STATUS.ACCEPTED,
     status: result.status.description,
-    statusId: result.status.id,
-    stdout: decode(result.stdout),
     timeMs: Number.isFinite(seconds) ? Math.round(seconds * 1000) : null,
     memoryKb: result.memory ?? null,
   };
 }
 
-module.exports = { runCode, CodeRunnerError, _resetLanguageCache: () => (languageCache = { ids: null, fetchedAt: 0 }) };
+
+// ---------- many runs of the same program (one per test case) ----------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// POST /submissions/batch with a couple of retries when the runner says its queue is full or busy.
+async function createBatch(submissions) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await call("/submissions/batch?base64_encoded=true", { method: "POST", body: JSON.stringify({ submissions }) });
+    if (res.ok) {
+      const list = await res.json().catch(() => []);
+      if (!Array.isArray(list) || list.length !== submissions.length || list.some((s) => !s?.token)) {
+        console.error("Judge0 /submissions/batch returned an unexpected body");
+        throw new CodeRunnerError("The code runner isn't available right now.");
+      }
+      return list.map((s) => s.token);
+    }
+    if ((res.status === 503 || res.status === 429) && attempt < 3) {
+      await sleep(1000 * 2 ** attempt);
+      continue;
+    }
+    await fail(res, "/submissions/batch");
+  }
+}
+
+// Polls until every token has finished. Returns the results in token order.
+async function collectBatch(tokens) {
+  const done = new Map();
+  const deadline = Date.now() + BATCH_POLL_BUDGET_MS;
+  while (done.size < tokens.length) {
+    if (Date.now() > deadline) throw new CodeRunnerError("The code runner took too long to respond.");
+    const pending = tokens.filter((t) => !done.has(t));
+    const res = await call(`/submissions/batch?base64_encoded=true&fields=*&tokens=${pending.map(encodeURIComponent).join(",")}`);
+    if (!res.ok) await fail(res, "/submissions/batch (poll)");
+    const body = await res.json().catch(() => ({}));
+    for (const r of Array.isArray(body?.submissions) ? body.submissions : []) {
+      if (r?.token && isFinished(r)) done.set(r.token, r);
+    }
+    if (done.size < tokens.length) await sleep(POLL_INTERVAL_MS);
+  }
+  return tokens.map((t) => done.get(t));
+}
+
+// Runs `code` once per entry of `stdins` (same limits for all) and returns one normalised result per entry:
+// { statusId, status, stdout, stderr, compileOutput, message, timeMs, memoryKb, exitCode }.
+// Nothing is compared here: the caller decides what counts as a correct output.
+async function runBatch({ language, code, stdins, limits }) {
+  const languageId = await resolveLanguageId(language);
+  const fields = limitFields(limits);
+  const source = encode(code);
+  const out = [];
+  // At most BATCH_SIZE runs and about 3 MB of input per request, so a few huge cases don't make one giant body.
+  const chunks = [];
+  for (let i = 0, bytes = 0; i < stdins.length; i++) {
+    const size = (stdins[i] || "").length;
+    if (!chunks.length || chunks[chunks.length - 1].length >= BATCH_SIZE || bytes + size > MAX_BATCH_BYTES) {
+      chunks.push([]);
+      bytes = 0;
+    }
+    chunks[chunks.length - 1].push(stdins[i]);
+    bytes += size;
+  }
+  for (const chunk of chunks) {
+    const tokens = await createBatch(
+      chunk.map((stdin) => ({ language_id: languageId, source_code: source, ...(stdin ? { stdin: encode(stdin) } : {}), ...fields }))
+    );
+    for (const r of await collectBatch(tokens)) {
+      if (statusIdOf(r) === STATUS.INTERNAL_ERROR) {
+        console.error(`Judge0 internal error: ${decode(r.message)}`);
+        throw new CodeRunnerError("The code runner had a problem. Try again.");
+      }
+      const seconds = Number.parseFloat(r.time);
+      out.push({
+        statusId: statusIdOf(r),
+        status: r.status?.description ?? "",
+        stdout: decode(r.stdout),
+        stderr: decode(r.stderr),
+        compileOutput: decode(r.compile_output),
+        message: decode(r.message),
+        timeMs: Number.isFinite(seconds) ? Math.round(seconds * 1000) : null,
+        memoryKb: r.memory ?? null,
+        exitCode: r.exit_code ?? null,
+      });
+    }
+  }
+  return out;
+}
+
+module.exports = { runCode, runBatch, STATUS, DEFAULT_LIMITS, CodeRunnerError, _resetLanguageCache: () => (languageCache = { ids: null, fetchedAt: 0 }) };

@@ -7,6 +7,8 @@ const ProctorEvent = require("../models/proctorEvent");
 const SessionLog = require("../models/sessionLog");
 const { SESSION_IDLE_MS } = require("../middleware/auth");
 const { sendResume, apiUrl } = require("../services/resume");
+const { compare } = require("../services/comparison");
+const { aiInteractionRows, codingRows } = require("../services/exports");
 const {
   isInterviewType, domainFor, sequenceMatchesType, maxScoreFor, sectionOf, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice,
   usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, AI_SPLIT, validateQuestionOverrides,
@@ -81,10 +83,11 @@ exports.listQuestionSequences = async (req, res, next) => {
     }
 
     let sequences = await QuestionSequence.find({ domain: domainFor(typeOfInterview) })
-      .select("name questions.aiAllowed questions.prompt questions.axis")
-      .sort("name");
+    .select("name questions.aiAllowed questions.prompt questions.axis")
+    .sort("name")
+    .lean();
     // SDE / Non-SDE need exactly 5 no-AI + 5 AI questions; don't offer sequences that can't run.
-    if (usesAiSplit(typeOfInterview)) sequences = sequences.filter((s) => !validateAiSplit(s.questions));
+    if (usesAiSplit(typeOfInterview)) sequences = sequences.filter((s) => !validateSlots(buildSlots(s.questions, s.questions.length)));
     res.json({
       sequences: sequences.map((s) => ({
         id: s._id,
@@ -151,7 +154,7 @@ exports.createAssessment = async (req, res, next) => {
     }
 
     if (usesAiSplit(typeOfInterview)) {
-      const problem = validateAiSplit(sequence.questions);
+      const problem = validateSlots(buildSlots(sequence.questions, sequence.questions.length));
       if (problem) return res.status(400).json({ error: `That question sequence can't be used for a ${typeOfInterview} interview: ${problem}` });
     }
 
@@ -375,6 +378,44 @@ exports.downloadResultsCsv = async (req, res, next) => {
   }
 };
 
+
+function sendCsv(res, name, header, rows) {
+  const lines = [header.map(csvCell).join(","), ...rows.map((r) => r.map(csvCell).join(","))];
+  res.set({
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Disposition": `attachment; filename="${name}.csv"`,
+    "Cache-Control": "no-store",
+  });
+  res.send("\uFEFF" + lines.join("\r\n") + "\r\n");
+}
+
+// GET /api/assessments/:id/ai-interactions.csv  and  /coding.csv
+// Separate exports: every Helper exchange, and every answer submitted as code with how it ran.
+const exportFor = (build, suffix, header, toRow) => async (req, res, next) => {
+  try {
+    const assessment = await findOwned(req);
+    if (!assessment) return res.status(404).json({ error: "Assessment not found" });
+    const questions = assessment.effectiveQuestions();
+    const attempts = await Attempt.find({ assessment: assessment._id }).populate("candidate", "name").sort({ createdAt: 1 });
+    const rows = attempts.flatMap((a) => build(a, questions).map((r) => toRow(a, r)));
+    sendCsv(res, `${suffix}-${assessment.token ?? assessment._id}`, header, rows);
+  } catch (err) {
+    next(err);
+  }
+};
+
+exports.downloadAiInteractionsCsv = exportFor(
+  aiInteractionRows, "ai-interactions",
+  ["Candidate ID", "Question ID", "Question #", "Prompt", "AI response", "Timestamp", "Interaction number"],
+  (a, r) => [a.candidate?._id ?? "", r.questionId, r.question, r.prompt, r.response, r.timestamp, r.interaction]
+);
+
+exports.downloadCodingCsv = exportFor(
+  codingRows, "coding",
+  ["Candidate ID", "Question ID", "Question #", "Final code", "Language", "Test results", "Last run output", "Runs", "Execution time (ms)"],
+  (a, r) => [a.candidate?._id ?? "", r.questionId, r.question, r.code, r.language, r.testResults, r.output, r.runs, r.executionMs]
+);
+
 // GET /api/assessments/:id/results/:attemptId
 // One candidate's written answers, AI scores and Helper conversation, stage by stage, next to the recruiter's guidance notes.
 exports.getAttemptDetail = async (req, res, next) => {
@@ -445,6 +486,15 @@ exports.getAttemptDetail = async (req, res, next) => {
           maxScore: isMultipleChoice ? 1 : 5,
           trapClaim: q.trapClaim ?? null,
           skipped: attempt.skippedStages.includes(i),
+          // Coding stages: how the final submission did against the test cases (verdicts only, no hidden data).
+          // Recruiter-only, but the test cases themselves are shown only as counts and verdicts.
+          coding: q.coding
+            ? {
+                hiddenCount: q.coding.testCases.filter((t) => !t.sample).length,
+                sampleCount: q.coding.testCases.filter((t) => t.sample).length,
+                result: attempt.testResults.find((r) => r.stage === i) ?? null,
+              }
+            : null,
           answer:
             attempt.skippedStages.includes(i)
               ? null
@@ -578,6 +628,32 @@ exports.getDashboard = async (req, res, next) => {
       },
       generatedAt: new Date(),
     });
+  } catch (err) {
+    next(err);
+  }
+};
+
+
+// GET /api/assessments/:id/comparison   (id = an assessment id, or "all" for every AI-split assessment of this recruiter)
+// The main experiment: No-AI section vs AI section across candidates. Attempts that never answered anything are left out.
+exports.getComparison = async (req, res, next) => {
+  try {
+    let assessments;
+    if (req.params.id === "all") {
+      assessments = await Assessment.find({ recruiter: req.user._id, typeOfInterview: { $in: ["SDE", "Non-SDE"] } }).populate("questionSequence", "name questions");
+    } else {
+      const one = await findOwned(req);
+      if (!one) return res.status(404).json({ error: "Assessment not found" });
+      assessments = usesAiSplit(one.typeOfInterview) ? [one] : [];
+      if (!assessments.length) return res.status(400).json({ error: "This assessment type has no AI / No-AI split to compare" });
+    }
+    const items = [];
+    for (const a of assessments) {
+      const questions = a.effectiveQuestions();
+      const attempts = await Attempt.find({ assessment: a._id, "answers.0": { $exists: true } }).lean();
+      for (const attempt of attempts) items.push({ attempt, questions });
+    }
+    res.json({ scope: req.params.id === "all" ? "all" : "assessment", assessments: assessments.length, ...compare(items), generatedAt: new Date() });
   } catch (err) {
     next(err);
   }
