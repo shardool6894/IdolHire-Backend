@@ -2,7 +2,6 @@
 // requireAuth + requireRole("candidate") (see routes/candidates.js).
 //
 // Candidates can't start a conversation: they can only read and reply to recruiters who wrote first.
-const { HttpError } = require("../middleware/errorHandler");
 const Message = require("../models/message");
 const { cleanMessage } = require("../services/messageInput");
 const { OBJECT_ID_RE, publicMessage, loadThread, listConversations } = require("../services/messaging");

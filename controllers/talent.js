@@ -13,7 +13,6 @@ const { rankByName } = require("../services/nameMatch");
 const { cleanMessage } = require("../services/messageInput");
 const { OBJECT_ID_RE, displayName, publicMessage, loadThread, listConversations: conversationsFor } = require("../services/messaging");
 const { sendResume, apiUrl } = require("../services/resume");
-const { HttpError } = require("../middleware/errorHandler");
 
 const MAX_QUERY = 100;
 const MAX_POOL = 5000; // candidate names scanned per search

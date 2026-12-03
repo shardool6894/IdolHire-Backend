@@ -1,0 +1,31 @@
+# API + MongoDB on one machine. Judge0 is NOT here on purpose: it needs privileged containers,
+# so it runs on its own host (see deploy/judge0). Start with:  docker compose up -d --build
+services:
+  api:
+    build: .
+    env_file: .env # copy .env.example to .env and fill it in
+    environment:
+      # Overrides the value in .env so the API always talks to the bundled database.
+      MONGODB_URI: mongodb://mongo:27017/idolhire
+      PORT: "8000"
+    ports:
+      - "8000:8000"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:7
+    volumes:
+      - mongo-data:/data/db
+    # Not published to the host: only the api container can reach it.
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  mongo-data:

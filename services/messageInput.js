@@ -8,10 +8,9 @@ const { HttpError } = require("../middleware/errorHandler");
 class ValidationError extends HttpError {
   constructor(message) {
     super(400, message);
+    this.name = "ValidationError";
   }
 }
-
-const hasControlChar = (s) => [...s].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
 
 // Body values must be plain strings, otherwise operators like {"$gt": ""} could reach the database.
 function text(value, label, max) {
@@ -33,7 +32,7 @@ function cleanMessage(input, { allowCode }) {
   }
 
   if (meetingCode) {
-    if (hasControlChar(meetingCode)) {
+    if (/[\u0000-\u001f\u007f]/.test(meetingCode)) {
       throw new ValidationError("Meeting code can't contain line breaks");
     }
     // Candidates click these. A bare code ("abc-defg-hij", "123 4567 8901") is fine, but anything that
