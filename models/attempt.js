@@ -63,6 +63,8 @@ const attemptSchema = new mongoose.Schema(
     startedAt: { type: Date, required: true },
     expiresAt: { type: Date, required: true }, // startedAt + duration, fixed when the attempt starts
     submittedAt: { type: Date },
+    gradingClaimedAt: { type: Date }, // services/gradingSweeper.js: which instance is finishing this attempt
+    gradingTries: { type: Number, default: 0 },
     // Written answers, in stage order. Stages are answered one at a time and answers are
     // final, so this array only ever grows and `answers.length` is the current stage.
     answers: { type: [String], default: [] },
@@ -91,5 +93,9 @@ const attemptSchema = new mongoose.Schema(
 
 // A candidate can only attempt each assessment once.
 attemptSchema.index({ assessment: 1, candidate: 1 }, { unique: true });
+// Candidate-first lookups of the running attempt (services/proctor.js, routes/sandbox.js).
+attemptSchema.index({ candidate: 1, submittedAt: 1, expiresAt: 1 });
+// The grading sweeper looks for recently submitted attempts.
+attemptSchema.index({ submittedAt: 1 });
 
 module.exports = mongoose.models.Attempt || mongoose.model("Attempt", attemptSchema);

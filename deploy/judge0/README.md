@@ -29,7 +29,13 @@ docker compose up -d
 curl -H "X-Auth-Token: <AUTHN_TOKEN>" http://<host>:2358/system_info
 ```
 
-Then in the API's `.env`: `JUDGE0_URL=http://<host>:2358` and `JUDGE0_AUTH_TOKEN=<AUTHN_TOKEN>`.
+### Running next to the API on one Docker host
+
+Both stacks join the external network `idolhire-net` (`docker network create idolhire-net`, once). The API's
+`docker-compose.yml` then reaches Judge0 as `http://judge0:2358`; only `JUDGE0_AUTH_TOKEN` (= `AUTHN_TOKEN` in `judge0.conf`)
+must be in the API's `.env`.
+
+On separate hosts, in the API's `.env`: `JUDGE0_URL=http://<host>:2358` and `JUDGE0_AUTH_TOKEN=<AUTHN_TOKEN>`.
 
 Known host gotcha (from memory of Judge0 1.13's docs, verify on your OS): Judge0 1.13 needs **cgroup v1**. Ubuntu 22.04+
 and recent Debian default to v2, so add `systemd.unified_cgroup_hierarchy=0` to the kernel command line and reboot,

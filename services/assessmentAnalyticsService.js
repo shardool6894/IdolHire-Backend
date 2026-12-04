@@ -71,27 +71,74 @@ async function loadSessionsByAttempt(attempts) {
   );
 }
 
-// The dashboard polls /dashboard and /students together every few seconds, and both need the same rows.
-// Sharing one result for a few seconds (and one in-flight promise) avoids doing the whole load twice per poll.
-// Keep this well under the 2-minute "online" window so the live view still feels live.
+// The dashboard polls /dashboard and /students together every few seconds from every open tab, and both need
+// the same rows. One shared result (and one in-flight load) serves all of them.
+//  - Fresh for ROWS_TTL_MS: served as is.
+//  - Older but under ROWS_STALE_MS: served immediately while ONE background reload refreshes it, so a poll never
+//    waits for the database (the UI refreshes every 10 s, so 5-35 s old data still feels live).
+//  - Older than that, or never loaded: wait for the load.
+// A failed load is never kept.
 const ROWS_TTL_MS = 5000;
-const rowsCache = new Map(); // assessmentId -> { at, promise }
+const ROWS_STALE_MS = 30000;
+const rowsCache = new Map(); // assessmentId -> { at, promise, rows, refreshing }
+
+function startLoad(key, assessment, previous) {
+  const entry = { at: Date.now(), promise: null, rows: null, refreshing: false };
+  entry.promise = computeStudentRows(assessment).then((rows) => {
+    entry.rows = rows;
+    return rows;
+  });
+  rowsCache.set(key, entry);
+  entry.promise.catch(() => {
+    // Drop the failure; if we were refreshing, keep serving the previous (stale) entry until it ages out.
+    if (rowsCache.get(key) !== entry) return;
+    if (previous?.rows) rowsCache.set(key, { ...previous, refreshing: false });
+    else rowsCache.delete(key);
+  });
+  // Free the rows once they are too stale to serve. unref() so this timer never keeps the process alive.
+  setTimeout(() => rowsCache.get(key) === entry && rowsCache.delete(key), ROWS_STALE_MS).unref();
+  return entry;
+}
 
 function loadStudentRows(assessment) {
   const key = String(assessment._id);
   const hit = rowsCache.get(key);
-  if (hit && Date.now() - hit.at < ROWS_TTL_MS) return hit.promise;
+  const age = hit ? Date.now() - hit.at : Infinity;
+  if (hit && age < ROWS_TTL_MS) return hit.promise;
+  if (hit?.rows && age < ROWS_STALE_MS) {
+    if (!hit.refreshing) {
+      hit.refreshing = true;
+      startLoad(key, assessment, hit);
+    }
+    return Promise.resolve(hit.rows);
+  }
+  return startLoad(key, assessment, null).promise;
+}
 
-  const entry = { at: Date.now(), promise: computeStudentRows(assessment) };
-  rowsCache.set(key, entry);
-  const drop = () => {
-    if (rowsCache.get(key) === entry) rowsCache.delete(key); // a newer entry for this key stays
-  };
-  // Never cache a failure: drop it so the next request retries.
-  entry.promise.catch(drop);
-  // Free the rows once they're stale. unref() so this timer never keeps the process alive on shutdown.
-  setTimeout(drop, ROWS_TTL_MS).unref();
-  return entry.promise;
+// Counts and the default ordering depend only on the rows, so compute them once per load, not once per request.
+const derived = new WeakMap(); // rows array -> { counts, sorted }
+function derive(rows) {
+  let d = derived.get(rows);
+  if (!d) {
+    const count = (status) => rows.filter((r) => r.status === status).length;
+    d = {
+      counts: {
+        joined: rows.length,
+        online: rows.filter((r) => r.online).length,
+        attempting: count("attempting"),
+        disconnected: count("disconnected"),
+        submitted: count("submitted"),
+        timeUp: count("time_up"),
+        aiUsers: rows.filter((r) => r.aiQuestionsUsed > 0).length,
+        flaggedStudents: rows.filter((r) => r.flags > 0).length,
+        totalFlags: rows.reduce((s, r) => s + r.flags, 0),
+      },
+      sorted: [...rows].sort((a, b) => b.flags - a.flags || new Date(b.startedAt) - new Date(a.startedAt)),
+      generatedAt: new Date(),
+    };
+    derived.set(rows, d);
+  }
+  return d;
 }
 
 async function computeStudentRows(assessment) {
@@ -102,16 +149,9 @@ async function computeStudentRows(assessment) {
     .limit(MAX_ATTEMPTS)
     .lean();
 
-  const tq = Date.now();
-  const timed = async (label, p) => {
-    const r = await p;
-    if (process.env.DEBUG_DASHBOARD === "1") console.log(`[dash]   ${label}: ${Date.now() - tq} ms`);
-    return r;
-  };
-  if (process.env.DEBUG_DASHBOARD === "1") console.log(`[dash]   attempts (${attempts.length}) loaded`);
   const [flagCounts, sessions] = await Promise.all([
-    timed("flag counts", aggregateFlagCounts(attempts)),
-    timed("session logs", loadSessionsByAttempt(attempts)),
+    aggregateFlagCounts(attempts),
+    loadSessionsByAttempt(attempts),
   ]);
 
   const now = Date.now();
@@ -268,26 +308,8 @@ async function getAttemptDetail(assessment, attemptId, resumeUrl) {
 }
 
 async function getDashboardData(assessment) {
-  const rows = await loadStudentRows(assessment);
-  const count = (status) => rows.filter((r) => r.status === status).length;
-
-  return {
-    assessment: assessment.toPublic(),
-    counts: {
-      registered: null,
-      notStarted: null,
-      joined: rows.length,
-      online: rows.filter((r) => r.online).length,
-      attempting: count("attempting"),
-      disconnected: count("disconnected"),
-      submitted: count("submitted"),
-      timeUp: count("time_up"),
-      aiUsers: rows.filter((r) => r.aiQuestionsUsed > 0).length,
-      flaggedStudents: rows.filter((r) => r.flags > 0).length,
-      totalFlags: rows.reduce((s, r) => s + r.flags, 0),
-    },
-    generatedAt: new Date(),
-  };
+  const { counts, generatedAt } = derive(await loadStudentRows(assessment));
+  return { assessment: assessment.toPublic(), counts: { registered: null, notStarted: null, ...counts }, generatedAt };
 }
 
 async function getComparisonData(assessments, scope) {
@@ -318,11 +340,10 @@ async function listPaginatedStudents(assessment, query) {
   const flaggedOnly = query.flagged === "1";
   const page = Math.max(1, Number.parseInt(query.page, 10) || 1);
 
-  let rows = [...(await loadStudentRows(assessment))]; // copy: rows.sort() below must not reorder the cached array
+  let rows = derive(await loadStudentRows(assessment)).sorted; // already ordered; filter() below never mutates it
   if (q) rows = rows.filter((r) => [r.name, r.email, r.candidateId].some((v) => v.toLowerCase().includes(q)));
   if (status) rows = rows.filter((r) => r.status === status);
   if (flaggedOnly) rows = rows.filter((r) => r.flags > 0);
-  rows.sort((a, b) => b.flags - a.flags || new Date(b.startedAt) - new Date(a.startedAt));
 
   const pages = Math.max(1, Math.ceil(rows.length / MONITOR_PAGE));
   return {

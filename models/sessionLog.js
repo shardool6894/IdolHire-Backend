@@ -16,5 +16,7 @@ const sessionLogSchema = new mongoose.Schema(
 
 // Dashboard loads logs for many users newest-first; this serves the filter and the sort from the index.
 sessionLogSchema.index({ user: 1, loggedInAt: -1 });
+// Old sign-ins expire on their own (SESSION_LOG_TTL_DAYS, default 180) so the collection cannot grow forever.
+sessionLogSchema.index({ loggedInAt: 1 }, { expireAfterSeconds: (Number(process.env.SESSION_LOG_TTL_DAYS) || 180) * 86400 });
 
 module.exports = mongoose.models.SessionLog || mongoose.model("SessionLog", sessionLogSchema);

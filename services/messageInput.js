@@ -32,6 +32,7 @@ function cleanMessage(input, { allowCode }) {
   }
 
   if (meetingCode) {
+    // eslint-disable-next-line no-control-regex -- rejecting control characters is the point
     if (/[\u0000-\u001f\u007f]/.test(meetingCode)) {
       throw new ValidationError("Meeting code can't contain line breaks");
     }

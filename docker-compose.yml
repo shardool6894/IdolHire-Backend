@@ -1,31 +1,41 @@
-# API + MongoDB on one machine. Judge0 is NOT here on purpose: it needs privileged containers,
-# so it runs on its own host (see deploy/judge0). Start with:  docker compose up -d --build
+# API + AI service. Start with:  docker compose up -d --build
+#  - MongoDB is NOT here: set MONGODB_URI in .env (e.g. your Atlas connection string).
+#  - Judge0 is NOT here on purpose: it needs privileged containers, so it runs as its own compose project
+#    (deploy/judge0). The two projects talk over the shared "idolhire-net" network:
+#        docker network create idolhire-net      # once
+#        (cd deploy/judge0 && docker compose up -d)
 services:
   api:
     build: .
     env_file: .env # copy .env.example to .env and fill it in
     environment:
-      # Overrides the value in .env so the API always talks to the bundled database.
-      MONGODB_URI: mongodb://mongo:27017/idolhire
+      MONGODB_URI: "${MONGODB_URI:?set MONGODB_URI in .env}"
+      # Service names on the compose networks (override whatever .env says).
+      AI_SERVICE_URL: "http://ai:8100"
+      JUDGE0_URL: "http://judge0:2358" # JUDGE0_AUTH_TOKEN / JUDGE0_AUTH_HEADER still come from .env
       PORT: "8000"
     ports:
       - "8000:8000"
     depends_on:
-      mongo:
+      ai:
         condition: service_healthy
+    networks: [default, idolhire]
     restart: unless-stopped
 
-  mongo:
-    image: mongo:7
-    volumes:
-      - mongo-data:/data/db
+  ai:
+    build: ../AI
+    environment:
+      # Read from .env next to this file. Must be the same value the api container uses (it refuses to start without it).
+      AI_SERVICE_KEY: "${AI_SERVICE_KEY:?set AI_SERVICE_KEY in .env}"
+      GROQ_API_KEY: "${GROQ_API_KEY:-}"
+      GROQ_MODEL: "${GROQ_MODEL:-openai/gpt-oss-20b}"
+      GROQ_SMART_MODEL: "${GROQ_SMART_MODEL:-openai/gpt-oss-120b}"
     # Not published to the host: only the api container can reach it.
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
+    expose:
+      - "8100"
     restart: unless-stopped
 
-volumes:
-  mongo-data:
+networks:
+  idolhire:
+    name: idolhire-net
+    external: true

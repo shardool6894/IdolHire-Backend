@@ -5,6 +5,7 @@
 const Message = require("../models/message");
 const { cleanMessage } = require("../services/messageInput");
 const { OBJECT_ID_RE, publicMessage, loadThread, listConversations } = require("../services/messaging");
+const { HttpError } = require("../middleware/errorHandler");
 
 const MAX_CONVERSATIONS = 100;
 

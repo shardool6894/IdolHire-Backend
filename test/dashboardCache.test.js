@@ -124,6 +124,32 @@ test("expired entries are removed so the cache does not grow forever", async (t)
   await getDashboardData(fakeAssessment());
   assert.equal(_cacheSize(), before + 1);
 
-  t.mock.timers.tick(5000);
+  t.mock.timers.tick(30000); // kept up to the stale window so it can be served while reloading
   assert.equal(_cacheSize(), before);
+});
+test("a stale entry is served at once while one background reload runs", async (t) => {
+  const db = stubDb(t);
+  const tick = fakeClock(t);
+  const assessment = fakeAssessment();
+
+  await getDashboardData(assessment);
+  tick(6000); // past the TTL, inside the stale window
+  const [a, b] = await Promise.all([getDashboardData(assessment), getDashboardData(assessment)]);
+
+  assert.equal(a.counts.joined, 1);
+  assert.equal(b.counts.joined, 1);
+  assert.equal(db.loads, 2); // the first load plus ONE refresh for both polls
+});
+
+test("a failed background reload keeps serving the stale rows", async (t) => {
+  const db = stubDb(t);
+  const tick = fakeClock(t);
+  const assessment = fakeAssessment();
+
+  await getDashboardData(assessment);
+  db.fail = true;
+  tick(6000);
+  assert.equal((await getDashboardData(assessment)).counts.joined, 1); // stale, refresh fails quietly
+  await new Promise((r) => setImmediate(r));
+  assert.equal((await getDashboardData(assessment)).counts.joined, 1); // still stale-served, not an error
 });

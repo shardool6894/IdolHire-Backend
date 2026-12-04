@@ -16,6 +16,7 @@ const fake = (p, exports) => {
 };
 
 const { AI_SPLIT, validateAiSplit } = require("../config/interviewTypes");
+const { errorHandler } = require("../middleware/errorHandler");
 const questions = Array.from({ length: AI_SPLIT.total }, (_, i) => ({ prompt: `Q${i + 1}`, aiAllowed: i >= AI_SPLIT.noAi }));
 
 let answersGiven = 0;
@@ -29,11 +30,11 @@ const attempt = () => ({
 const assessmentFor = (type) => ({ typeOfInterview: type, questionSequence: { _id: "s", name: "S", questions }, effectiveQuestions: () => questions });
 let type = "SDE";
 fake("models/attempt.js", {
-  findOne: async () => attempt(),
+  findOne: () => ({ select: async () => attempt() }),
   findOneAndUpdate: async () => ({}),
   updateOne: async () => ({}),
 });
-fake("models/assessment.js", { findById: () => ({ populate: async () => assessmentFor(type) }) });
+fake("services/assessmentCache.js", { getAssessmentById: async () => assessmentFor(type), getOpenAssessmentByToken: async () => assessmentFor(type) });
 fake("models/proctorEvent.js", { TYPES: [], create: async () => ({}) });
 fake("services/proctor.js", { logEvent: async () => {} });
 fake("services/aiService.js", {
@@ -46,7 +47,10 @@ const { askHelperHint, lockHelper } = require("../controllers/attempts");
 const call = async (fn) => {
   const out = { status: 200, body: null };
   const res = { status: (c) => ((out.status = c), res), json: (b) => ((out.body = b), res) };
-  await fn({ params: { id: "a".repeat(24) }, user: { _id: "u" }, body: { message: "help?" } }, res, (e) => { throw e; });
+  // Controllers throw HttpError; the central error handler turns it into the response, as in the real app.
+  const req = { params: { id: "a".repeat(24) }, user: { _id: "u" }, body: { message: "help?" }, method: "POST", originalUrl: "/" };
+  const next = (e) => errorHandler(e, req, res, () => {});
+  await fn(req, res, next).catch(next);
   return out;
 };
 

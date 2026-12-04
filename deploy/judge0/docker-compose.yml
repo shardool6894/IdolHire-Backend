@@ -3,6 +3,7 @@
 # to build its sandbox, so anything running next to it should be assumed reachable by a sandbox escape.
 #
 #   cp judge0.conf.example judge0.conf   # then set the three secrets inside
+#   docker network create idolhire-net   # once; shared with the API stack
 #   docker compose up -d
 #
 # Only the API server's address may reach port 2358: keep it bound to a private interface / security group.
@@ -17,8 +18,12 @@ services:
     volumes:
       - ./judge0.conf:/judge0.conf:ro
     ports:
-      - "2358:2358" # restrict at the firewall / security group to the IdolHire API host only
+      - "127.0.0.1:2358:2358" # restrict at the firewall / security group to the IdolHire API host only
     privileged: true
+    networks:
+      default:
+      idolhire: # shared with the API's compose project; reachable there as http://judge0:2358
+        aliases: [judge0]
     logging: *default-logging
     restart: always
     depends_on: [db, redis]
@@ -48,6 +53,11 @@ services:
     env_file: judge0.conf
     logging: *default-logging
     restart: always
+
+networks:
+  idolhire:
+    name: idolhire-net # create once:  docker network create idolhire-net
+    external: true
 
 volumes:
   judge0-data:

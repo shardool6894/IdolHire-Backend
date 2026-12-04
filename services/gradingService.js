@@ -1,5 +1,5 @@
 const Attempt = require("../models/attempt");
-const Assessment = require("../models/assessment");
+const { getAssessmentById } = require("./assessmentCache");
 const ProctorEvent = require("../models/proctorEvent");
 const ai = require("./aiService");
 const { evaluateCodingStage } = require("./codingStageService");
@@ -48,9 +48,42 @@ async function gradeStage(attempt, questions, stage) {
   return res.modifiedCount > 0 ? evaluation : null;
 }
 
+// Grading started when an answer was saved but not finished yet, keyed "attemptId:stage". Submit waits for these
+// instead of grading the same stage twice. A restart loses them; submit then grades whatever has no score.
+const inFlight = new Map();
+
+const RETRY_DELAYS_MS = [1000, 3000];
+const isBusy = (err) => err instanceof ai.AiServiceError && [429, 502, 503].includes(err.status);
+
+async function gradeWithRetry(attempt, questions, stage) {
+  for (let i = 0; ; i++) {
+    try {
+      return await gradeStage(attempt, questions, stage);
+    } catch (err) {
+      if (i >= RETRY_DELAYS_MS.length || !isBusy(err)) throw err;
+      await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[i] * (0.75 + Math.random() * 0.5))); // jitter: no stampede
+    }
+  }
+}
+
+// Fire and forget: never rejects.
+function gradeInBackground(attempt, questions, stage) {
+  const key = `${attempt._id}:${stage}`;
+  if (inFlight.has(key)) return inFlight.get(key);
+  const p = gradeWithRetry(attempt, questions, stage)
+    .catch((err) => console.error(`Grading stage ${stage} failed: ${err.message}`))
+    .finally(() => inFlight.delete(key));
+  inFlight.set(key, p);
+  return p;
+}
+
+const waitForGrading = (attemptId) =>
+  Promise.all([...inFlight].filter(([k]) => k.startsWith(`${attemptId}:`)).map(([, p]) => p));
+
 async function gradeAndSummarize(attemptId) {
+  await waitForGrading(attemptId);
   const attempt = await Attempt.findById(attemptId);
-  const assessment = await Assessment.findById(attempt.assessment).populate("questionSequence");
+  const assessment = await getAssessmentById(attempt.assessment);
   const questions = assessment.effectiveQuestions();
   const isPureAptitude = questions.length > 0 && questions.every(isMultipleChoice);
 
@@ -111,5 +144,6 @@ async function gradeAndSummarize(attemptId) {
 
 module.exports = {
   gradeStage,
+  gradeInBackground,
   gradeAndSummarize,
 };

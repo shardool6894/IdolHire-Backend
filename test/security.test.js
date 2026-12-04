@@ -54,14 +54,14 @@ test("shared IP: route limits are high enough for a 60-candidate lab", () => {
   const fakeExpress = Object.assign(() => ({}), { Router: () => ({ use() {}, get() {}, post() {}, put() {}, patch() {}, delete() {}, param() {} }) });
   const rl = () => Object.assign((o) => (calls.push(o), (q, s, n) => n()), { ipKeyGenerator: (x) => x });
   const anyFns = new Proxy({}, { get: () => () => {} });
-  stub({ express: fakeExpress, "express-rate-limit": rl(), "controllers/auth": anyFns, "middleware/auth": { requireAuth: () => {}, requireRole: () => () => {} } });
+  stub({ express: fakeExpress, "express-rate-limit": rl(), "controllers/auth": anyFns, "middleware/auth": { requireAuth: () => {}, requireAuthFast: () => {}, requireRole: () => () => {} } });
   delete process.env.AUTH_IP_LIMIT;
   require("../routes/auth");
   const ipCeiling = calls.find((c) => c.skipSuccessfulRequests && !c.keyGenerator);
   assert.ok(ipCeiling.limit >= 300, "per-IP failed-login ceiling");
   assert.ok(calls.find((c) => c.keyGenerator && c.skipSuccessfulRequests), "per IP+email limiter present");
   calls.length = 0;
-  stub({ express: fakeExpress, "express-rate-limit": rl(), "middleware/auth": { requireAuth: () => {}, requireRole: () => () => {} }, "controllers/attempts": anyFns, "middleware/validate": anyFns });
+  stub({ express: fakeExpress, "express-rate-limit": rl(), "middleware/auth": { requireAuth: () => {}, requireAuthFast: () => {}, requireRole: () => () => {} }, "controllers/attempts": anyFns, "middleware/validate": anyFns });
   require("../routes/attempts");
   const perUser = calls.filter((c) => c.keyGenerator);
   assert.ok(perUser.length >= 2, "preview/join keyed per candidate, not per IP");

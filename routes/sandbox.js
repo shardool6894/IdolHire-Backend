@@ -2,7 +2,7 @@
 const express = require("express");
 const { HttpError } = require("../middleware/errorHandler");
 const rateLimit = require("express-rate-limit");
-const { requireAuth, requireRole } = require("../middleware/auth");
+const { requireAuthFast: requireAuth, requireRole } = require("../middleware/auth");
 const Attempt = require("../models/attempt");
 const { runCode } = require("../services/codeRunner");
 

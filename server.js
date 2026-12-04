@@ -8,6 +8,7 @@ const cookieParser = require("cookie-parser");
 const { errorHandler, HttpError } = require("./middleware/errorHandler");
 const { requireObjectBody } = require("./middleware/validate");
 const { originGuard } = require("./middleware/csrf");
+const { startGradingSweeper } = require("./services/gradingSweeper");
 const { allowedOrigins: getAllowedOrigins, trustProxyHops } = require("./config/security");
 
 const required = ["MONGODB_URI", "JWT_SECRET", "GOOGLE_CLIENT_ID", "CLIENT_ORIGIN"];
@@ -93,26 +94,56 @@ let shuttingDown = false;
 
 async function start() {
   try {
-    await mongoose.connect(process.env.MONGODB_URI);
+    // Connection pool per API process (mongoose default 100 max). Keep processes x MONGO_MAX_POOL_SIZE under the
+    // database tier's connection limit (Atlas M0 allows 500, M10 1500).
+    await mongoose.connect(process.env.MONGODB_URI, {
+      ...(process.env.MONGO_MAX_POOL_SIZE && { maxPoolSize: Number(process.env.MONGO_MAX_POOL_SIZE) }),
+      ...(process.env.MONGO_MIN_POOL_SIZE && { minPoolSize: Number(process.env.MONGO_MIN_POOL_SIZE) }),
+    });
     console.log("MongoDB connected");
     server = app.listen(PORT, () => console.log(`API running on http://localhost:${PORT}`));
+    startGradingSweeper();
   } catch (err) {
     console.error("Failed to start:", err.message);
     process.exit(1);
   }
 }
 
-async function shutdown(signal) {
+const SHUTDOWN_TIMEOUT_MS = 10_000;
+
+async function shutdown(signal, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`${signal} received, shutting down...`);
-  if (server) await new Promise((resolve) => server.close(resolve));
-  await mongoose.connection.close();
-  process.exit(0);
+  // Keep-alive connections can hold server.close open forever: never wait longer than the timeout.
+  setTimeout(() => {
+    console.error(`Shutdown did not finish in ${SHUTDOWN_TIMEOUT_MS} ms, forcing exit.`);
+    process.exit(exitCode || 1);
+  }, SHUTDOWN_TIMEOUT_MS).unref();
+  try {
+    if (server) {
+      await new Promise((resolve) => {
+        server.close(resolve);
+        server.closeIdleConnections?.();
+      });
+    }
+    await mongoose.connection.close();
+  } catch (err) {
+    console.error("Error during shutdown:", err);
+    exitCode = exitCode || 1;
+  }
+  process.exit(exitCode);
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("unhandledRejection", (reason) => console.error("Unhandled rejection:", reason));
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled rejection:", reason);
+  shutdown("unhandledRejection", 1);
+});
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught exception:", err);
+  shutdown("uncaughtException", 1);
+});
 
 start();

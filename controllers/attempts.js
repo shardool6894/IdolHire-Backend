@@ -1,10 +1,10 @@
-const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const ProctorEvent = require("../models/proctorEvent");
 const { logEvent } = require("../services/proctor");
+const { getAssessmentById, getOpenAssessmentByToken } = require("../services/assessmentCache");
 const ai = require("../services/aiService");
 const codingService = require("../services/codingStageService");
-const { gradeStage, gradeAndSummarize } = require("../services/gradingService");
+const { gradeInBackground, gradeAndSummarize } = require("../services/gradingService");
 const { HttpError } = require("../middleware/errorHandler");
 const {
   isCodingQuestion,
@@ -20,6 +20,7 @@ const {
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 const SUBMIT_GRACE_MS = 30 * 1000;
+const GRADING_WAIT_MS = Number(process.env.GRADING_WAIT_MS) || 15 * 1000;
 const MAX_ANSWER_CHARS = 4000;
 const MAX_HELPER_MESSAGE_CHARS = 500;
 const MAX_HELPER_QUESTIONS_PER_STAGE = 10;
@@ -77,9 +78,7 @@ async function findOpenAssessment(rawToken) {
     throw new HttpError(400, "Enter the assessment token");
   }
   if (rawToken.trim().length > 32) throw new HttpError(404, "Invalid or closed assessment token");
-  const assessment = await Assessment.findOne({ token: rawToken.trim().toUpperCase(), status: "OPEN" }).populate(
-    "questionSequence"
-  );
+  const assessment = await getOpenAssessmentByToken(rawToken.trim().toUpperCase());
   if (!assessment) {
     throw new HttpError(404, "Invalid or closed assessment token");
   }
@@ -110,12 +109,12 @@ function validateAssessmentConfig(assessment) {
   return null;
 }
 
-async function findCandidateAttempt(req, projection = null) {
+// codeRuns can hold hundreds of KB of program output and no exam step needs it.
+async function findCandidateAttempt(req, projection = "-codeRuns") {
   if (!OBJECT_ID_RE.test(req.params.id)) {
     throw new HttpError(404, "Attempt not found");
   }
-  const query = Attempt.findOne({ _id: req.params.id, candidate: req.user._id });
-  const attempt = projection ? await query.select(projection) : await query;
+  const attempt = await Attempt.findOne({ _id: req.params.id, candidate: req.user._id }).select(projection);
   if (!attempt) {
     throw new HttpError(404, "Attempt not found");
   }
@@ -132,7 +131,7 @@ async function loadActiveAttempt(req) {
     throw new HttpError(403, "Time is up for this assessment");
   }
 
-  const assessment = await Assessment.findById(attempt.assessment).populate("questionSequence");
+  const assessment = await getAssessmentById(attempt.assessment);
   if (!assessment?.questionSequence) {
     throw new HttpError(404, "This assessment is no longer available");
   }
@@ -346,19 +345,15 @@ exports.saveAnswer = async (req, res) => {
   const updated = await Attempt.findOneAndUpdate(
     { _id: attempt._id, submittedAt: { $exists: false }, answers: { $size: current } },
     { $push: { answers: text, answeredAt: new Date() }, $addToSet: { lockedStages: current } },
-    { returnDocument: "after" }
+    { returnDocument: "after", projection: "-codeRuns" }
   );
   if (!updated) throw new HttpError(409, "That stage was already answered");
 
-  let graded = true;
-  try {
-    await gradeStage(updated, questions, current);
-  } catch (err) {
-    graded = false;
-    console.error(`Grading stage ${current} failed: ${err.message}`);
-  }
+  // Grading (an AI or code-runner call) must not hold the candidate on this question. The answer is already saved;
+  // grading runs in the background, and submit waits for it or grades whatever is still missing.
+  gradeInBackground(updated, questions, current);
 
-  res.json({ saved: true, graded });
+  res.json({ saved: true, graded: false });
 };
 
 // POST /api/attempts/:id/skip
@@ -373,11 +368,11 @@ exports.skipQuestion = async (req, res) => {
   const updated = await Attempt.findOneAndUpdate(
     { _id: attempt._id, submittedAt: { $exists: false }, answers: { $size: current } },
     { $push: { answers: "", answeredAt: new Date() }, $addToSet: { lockedStages: current, skippedStages: current } },
-    { returnDocument: "after" }
+    { returnDocument: "after", projection: "-codeRuns" }
   );
   if (!updated) throw new HttpError(409, "That stage was already answered");
 
-  await gradeStage(updated, questions, current);
+  gradeInBackground(updated, questions, current); // a skip scores 0 without any AI call, but keep one path
   res.json({ skipped: true });
 };
 
@@ -393,7 +388,22 @@ exports.submitAttempt = async (req, res) => {
   );
   if (!saved) throw new HttpError(409, "Already submitted");
 
-  res.json({ submitted: true, results: await gradeAndSummarize(attempt._id) });
+  // Grading and the AI summary can take a while when many candidates finish together. Wait a bounded time so the
+  // candidate usually sees their feedback, then answer anyway: grading carries on in the background and the
+  // sweeper finishes anything left over. The UI shows "Feedback isn't available yet." for a missing summary.
+  const grading = gradeAndSummarize(attempt._id);
+  grading.catch((err) => console.error(`Grading at submit failed: ${err.message}`));
+  const pending = {
+    overallFeedback: null,
+    improvementAreas: [],
+    flags: { total: 0 },
+    aiUsage: { questionsAsked: attempt.helperMessages.filter((m) => m.role === "candidate").length, tokensUsed: attempt.aiTokensUsed ?? 0 },
+  };
+  const results = await Promise.race([
+    grading.catch(() => null),
+    new Promise((resolve) => setTimeout(resolve, GRADING_WAIT_MS, null).unref()),
+  ]);
+  res.json({ submitted: true, results: results ?? pending });
 };
 
 // POST /api/attempts/:id/run-tests

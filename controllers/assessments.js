@@ -1,5 +1,7 @@
 const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
+const QuestionSequence = require("../models/questionSequence");
+const { invalidateAssessment } = require("../services/assessmentCache");
 const User = require("../models/user");
 const { sendResume, apiUrl } = require("../services/resume");
 const { aiInteractionRows, codingRows } = require("../services/exports");
@@ -14,8 +16,41 @@ const { parsePaging } = require("../middleware/validate");
 
 const MAX_COMPARED_ASSESSMENTS = 100;
 
-// Temporary diagnostics: start the API with DEBUG_DASHBOARD=1 to log where live-dashboard requests spend their time.
-const DEBUG = process.env.DEBUG_DASHBOARD === "1";
+// The polling endpoints (/dashboard, /students) re-check ownership on every poll from every open tab. The assessment
+// (with its question sequence) barely changes, so keep it for a few seconds instead of two DB round trips per poll.
+// Only the polling handlers use this; anything that edits or exports uses findOwned. Ownership is part of the key.
+const OWNED_TTL_MS = 10000;
+const MAX_OWNED_CACHED = 500;
+const ownedCache = new Map(); // `${assessmentId}:${recruiterId}` -> { at, promise }
+
+function dropOwned(assessmentId) {
+  for (const k of ownedCache.keys()) if (k.startsWith(`${assessmentId}:`)) ownedCache.delete(k);
+}
+
+async function findOwnedCached(req) {
+  const id = req.params.id;
+  if (!OBJECT_ID_RE.test(id)) return null;
+  const key = `${id}:${req.user._id}`;
+  let entry = ownedCache.get(key);
+  if (!entry || Date.now() - entry.at >= OWNED_TTL_MS) {
+    if (ownedCache.size >= MAX_OWNED_CACHED) ownedCache.delete(ownedCache.keys().next().value);
+    entry = { at: Date.now(), promise: loadOwned(id, req.user._id) };
+    ownedCache.set(key, entry);
+    // Not found or failed: do not keep it.
+    entry.promise.then((a) => a || ownedCache.get(key) !== entry || ownedCache.delete(key), () => ownedCache.get(key) === entry && ownedCache.delete(key));
+  }
+  return entry.promise;
+}
+
+// The cached document is shared by every poll, so the polling handlers must only read it (toPublic, effectiveQuestions).
+async function loadOwned(id, recruiterId) {
+  const raw = await Assessment.findOne({ _id: id, recruiter: recruiterId }).populate("questionSequence", "name questions").lean().exec();
+  if (!raw) return null;
+  const { questionSequence, ...rest } = raw;
+  const doc = Assessment.hydrate(rest);
+  doc.questionSequence = QuestionSequence.hydrate(questionSequence); // assigning a document marks the path as populated
+  return doc;
+}
 
 async function findOwned(req) {
   if (!OBJECT_ID_RE.test(req.params.id)) return null;
@@ -51,7 +86,10 @@ exports.updateAssessmentStatus = async (req, res, next) => {
   const assessment = await findOwned(req);
   if (!assessment) throw new HttpError(404, "Assessment not found");
 
-  res.json({ assessment: await assessmentService.updateAssessment(assessment, req.body) });
+  const updated = await assessmentService.updateAssessment(assessment, req.body);
+  dropOwned(req.params.id); // the dashboard must show the change on its next poll
+  invalidateAssessment(req.params.id); // candidates must see the new status/schedule soon
+  res.json({ assessment: updated });
 };
 
 // ---------- results, exports & resumes ----------
@@ -121,12 +159,9 @@ exports.getCandidateResume = async (req, res, next) => {
 // ---------- live dashboard & comparisons ----------
 
 exports.getDashboard = async (req, res, next) => {
-  const t0 = Date.now();
-  const assessment = await findOwned(req);
+  const assessment = await findOwnedCached(req);
   if (!assessment) throw new HttpError(404, "Assessment not found");
-  const t1 = Date.now();
   const data = await analyticsService.getDashboardData(assessment);
-  if (DEBUG) console.log(`[dash] dashboard: assessment lookup ${t1 - t0} ms, data ${Date.now() - t1} ms`);
   res.json(data);
 };
 
@@ -155,12 +190,9 @@ exports.getComparison = async (req, res, next) => {
 };
 
 exports.listStudents = async (req, res, next) => {
-  const t0 = Date.now();
-  const assessment = await findOwned(req);
+  const assessment = await findOwnedCached(req);
   if (!assessment) throw new HttpError(404, "Assessment not found");
-  const t1 = Date.now();
   const data = await analyticsService.listPaginatedStudents(assessment, req.query);
-  if (DEBUG) console.log(`[dash] students:  assessment lookup ${t1 - t0} ms, data ${Date.now() - t1} ms`);
   res.json(data);
 };
 

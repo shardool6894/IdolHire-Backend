@@ -3,14 +3,14 @@ const jwt = require("jsonwebtoken");
 const { OAuth2Client } = require("google-auth-library");
 const User = require("../models/user");
 const crypto = require("crypto");
-const { COOKIE_NAME, SESSION_IDLE_MS } = require("../middleware/auth");
+const { COOKIE_NAME, SESSION_IDLE_MS, invalidateUser } = require("../middleware/auth");
 const { logEvent } = require("../services/proctor");
 const { HttpError } = require("../middleware/errorHandler");
 const { trackLogin, trackLogout } = require("../services/sessionLog");
 const { cookieOptions } = require("../config/security");
 const PasswordReset = require("../models/passwordReset");
 const throttle = require("../services/loginThrottle");
-const { sendMail } = require("../services/mailer");
+const { sendMail, isConfigured: mailConfigured } = require("../services/mailer");
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -67,6 +67,7 @@ const startSession = trackLogin(async function startSession(req, res, user, stat
   if (user.role === "recruiter") {
     await User.updateOne({ _id: user._id }, { $push: { recruiterSessions: { $each: [{ id: sid, createdAt: new Date() }], $slice: -10 } } });
   }
+  invalidateUser(user._id); // the new session id must be visible to the very next request (cached auth)
   const token = jwt.sign({ sub: user.id, role: user.role, sid }, process.env.JWT_SECRET, {
     algorithm: "HS256",
     expiresIn: `${SESSION_DAYS}d`,
@@ -153,7 +154,7 @@ exports.login = async (req, res) => {
   }
 
   const normalized = email.trim().toLowerCase();
-  if (await throttle.lockRemaining(normalized)) {
+  if (await throttle.lockRemaining(normalized, req.ip)) {
     throw new HttpError(429, "Too many failed attempts. Please try again later.", "ACCOUNT_LOCKED");
   }
 
@@ -162,11 +163,11 @@ exports.login = async (req, res) => {
 
   // Unknown email, Google-only account and wrong password all look the same.
   if (!user || !user.passwordHash || !passwordOk) {
-    await throttle.recordFailure(normalized);
+    await throttle.recordFailure(normalized, req.ip);
     throw new HttpError(401, "Invalid email or password");
   }
   if (user.role !== role) return wrongRole(res, user.role);
-  await throttle.clear(normalized);
+  await throttle.clear(normalized, req.ip);
 
   return startSession(req, res, user);
 };
@@ -229,6 +230,7 @@ exports.googleAuth = async (req, res) => {
     user.name = user.name || googleName(payload);
     user.avatar = user.avatar || payload.picture;
     await user.save();
+    invalidateUser(user._id);
   }
 
   return startSession(req, res, user);
@@ -244,6 +246,7 @@ exports.logout = trackLogout(async (req, res) => {
     if (payload.sid) {
       await User.updateOne({ _id: payload.sub, "session.id": payload.sid }, { $unset: { session: "" } });
       await User.updateOne({ _id: payload.sub }, { $pull: { recruiterSessions: { id: payload.sid } } });
+      invalidateUser(payload.sub);
     }
   } catch {
     /* not signed in: nothing to release */
@@ -254,26 +257,45 @@ exports.logout = trackLogout(async (req, res) => {
 
 const esc = (v) => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-// POST /api/auth/forgot-password  { email }  -> always the same 200 answer.
+// Every answer takes at least this long, whether or not the account exists, so response time cannot reveal it.
+const RESET_MIN_MS = 1500;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// POST /api/auth/forgot-password  { email }  -> the same 200 answer whether or not the account exists.
+// If mail cannot be delivered the caller is told so (503) instead of being promised a link that never comes.
 exports.forgotPassword = async (req, res) => {
   const { email } = req.body;
   const message = "If an account with that email exists, a reset link has been sent.";
-  if (!isString(email) || email.length > MAX_EMAIL || !EMAIL_RE.test(email.trim())) return res.json({ message });
+  const floor = sleep(RESET_MIN_MS);
+  const done = async (fn) => {
+    await floor;
+    return fn();
+  };
+  if (!isString(email) || email.length > MAX_EMAIL || !EMAIL_RE.test(email.trim())) return done(() => res.json({ message }));
+  // Server misconfiguration, independent of the address: safe to report.
+  if (!mailConfigured()) {
+    console.error("Password reset unavailable: SMTP_URL is not configured.");
+    throw new HttpError(503, "Password reset email is temporarily unavailable. Please try again later.");
+  }
 
   const user = await User.findOne({ email: email.trim().toLowerCase() }).select("+passwordHash");
-  if (user?.passwordHash) {
-    const token = crypto.randomBytes(32).toString("hex");
-    await PasswordReset.deleteMany({ user: user._id }); // only the newest link works
-    await PasswordReset.create({
-      user: user._id,
-      tokenHash: crypto.createHash("sha256").update(token).digest("hex"),
-      expiresAt: new Date(Date.now() + RESET_MINUTES * 60 * 1000),
-    });
-    const base = (process.env.FRONTEND_URL || process.env.CLIENT_ORIGIN.split(",")[0]).trim().replace(/\/+$/, "");
-    // Not awaited: response time must not reveal whether the account exists.
-    const link = `${base}/reset-password?token=${token}`;
-    const first = esc((user.name || "").split(" ")[0] || "there");
-    sendMail({
+  if (!user?.passwordHash) {
+    await bcrypt.hash("dummy-reset-work", SALT_ROUNDS); // stand-in for the token + DB writes of the real branch
+    return done(() => res.json({ message }));
+  }
+
+  const token = crypto.randomBytes(32).toString("hex");
+  await PasswordReset.deleteMany({ user: user._id }); // only the newest link works
+  const reset = await PasswordReset.create({
+    user: user._id,
+    tokenHash: crypto.createHash("sha256").update(token).digest("hex"),
+    expiresAt: new Date(Date.now() + RESET_MINUTES * 60 * 1000),
+  });
+  const base = (process.env.FRONTEND_URL || process.env.CLIENT_ORIGIN.split(",")[0]).trim().replace(/\/+$/, "");
+  const link = `${base}/reset-password?token=${token}`;
+  const first = esc((user.name || "").split(" ")[0] || "there");
+  try {
+    await sendMail({
       to: user.email,
       subject: "Reset your IdolHire password",
       text: `Hi ${(user.name || "").split(" ")[0] || "there"},\n\nWe received a request to reset the password for your IdolHire account. Open this link to choose a new password (valid for ${RESET_MINUTES} minutes, one use only):\n\n${link}\n\nIf you didn't request this, you can ignore this email; your password won't change.\n\n- The IdolHire team`,
@@ -289,9 +311,14 @@ exports.forgotPassword = async (req, res) => {
 <p style="margin:0 0 18px;font-size:13px;color:#555">If you didn't request this, you can safely ignore this email; your password won't change.</p>
 <p style="margin:0;font-size:12px;color:#777;word-break:break-all">Button not working? Paste this link into your browser:<br>${link}</p>
 </td></tr></table></td></tr></table></body></html>`,
-    }).catch((err) => console.error(`Reset mail failed: ${err.message}`));
+    });
+  } catch (err) {
+    console.error(`Reset mail failed: ${err.message}`);
+    await PasswordReset.deleteOne({ _id: reset._id }).catch(() => {});
+    await floor;
+    throw new HttpError(503, "We couldn't send the reset email. Please try again in a few minutes.");
   }
-  return res.json({ message });
+  return done(() => res.json({ message }));
 };
 
 // POST /api/auth/reset-password  { token, password }
@@ -317,8 +344,9 @@ exports.resetPassword = async (req, res) => {
     { returnDocument: "after" }
   );
   if (user) {
+    invalidateUser(user._id);
     await PasswordReset.deleteMany({ user: user._id });
-    await throttle.clear(user.email);
+    await throttle.clearAccount(user.email);
   }
   res.clearCookie(COOKIE_NAME, cookieBase);
   return res.json({ message: "Password updated. Please sign in." });

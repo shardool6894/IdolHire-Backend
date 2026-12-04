@@ -3,7 +3,7 @@ const { validateIdParams } = require("../middleware/validate");
 const { HttpError } = require("../middleware/errorHandler");
 const rateLimit = require("express-rate-limit");
 const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runSampleTests, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
-const { requireAuth, requireRole } = require("../middleware/auth");
+const { requireAuthFast: requireAuth, requireRole } = require("../middleware/auth");
 const { userKey } = require("../middleware/rateLimitKeys");
 
 const router = express.Router();
