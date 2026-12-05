@@ -1,8 +1,8 @@
 const express = require("express");
 const { validateIdParams } = require("../middleware/validate");
 const { HttpError } = require("../middleware/errorHandler");
-const rateLimit = require("express-rate-limit");
-const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runSampleTests, skipQuestion, submitAttempt, logProctorEvent } = require("../controllers/attempts");
+const rateLimit = require("../middleware/rateLimit");
+const { previewAssessment, joinAssessment, askHelperHint, lockHelper, saveAnswer, runSampleTests, skipQuestion, submitAttempt, getSummary, logProctorEvent } = require("../controllers/attempts");
 const { requireAuthFast: requireAuth, requireRole } = require("../middleware/auth");
 const { userKey } = require("../middleware/rateLimitKeys");
 
@@ -15,12 +15,13 @@ validateIdParams(router, "id");
 const num = (name, fallback) => Number(process.env[name]) || fallback;
 const tooMany = (req, res, next) => next(new HttpError(429, "Too many attempts, please try again later."));
 const base = { windowMs: 15 * 60 * 1000, standardHeaders: true, legacyHeaders: false, handler: tooMany };
-const previewLimiter = rateLimit({ ...base, limit: 120, keyGenerator: userKey });
-const joinLimiter = rateLimit({ ...base, limit: 30, keyGenerator: userKey, skipSuccessfulRequests: true });
-const joinIpLimiter = rateLimit({ ...base, limit: num("JOIN_IP_LIMIT", 1500), skipSuccessfulRequests: true });
+const previewLimiter = rateLimit({ ...base, name: "attempts-preview", limit: 120, keyGenerator: userKey });
+const joinLimiter = rateLimit({ ...base, name: "attempts-join", limit: 30, keyGenerator: userKey, skipSuccessfulRequests: true });
+const joinIpLimiter = rateLimit({ ...base, name: "attempts-join-ip", limit: num("JOIN_IP_LIMIT", 1500), skipSuccessfulRequests: true });
 
 // Every Helper question is a paid AI call, so cap them per candidate (on top of the per-stage cap).
 const helperLimiter = rateLimit({
+  name: "attempts-helper",
   windowMs: 10 * 60 * 1000,
   limit: 30,
   standardHeaders: true,
@@ -31,6 +32,7 @@ const helperLimiter = rateLimit({
 
 // Each press of Run on a coding stage is a few runs on the code runner, so cap them per candidate.
 const testRunLimiter = rateLimit({
+  name: "attempts-run-tests",
   windowMs: 60 * 1000,
   limit: 12,
   standardHeaders: true,
@@ -41,6 +43,7 @@ const testRunLimiter = rateLimit({
 
 // Generous cap: tab switches and clipboard use can be frequent, but this stops log flooding.
 const proctorLimiter = rateLimit({
+  name: "attempts-proctor",
   windowMs: 60 * 1000,
   limit: 60,
   keyGenerator: (req) => String(req.user._id),
@@ -57,6 +60,8 @@ router.post("/:id/answers", saveAnswer);
 router.post("/:id/run-tests", testRunLimiter, runSampleTests);
 router.post("/:id/skip", skipQuestion);
 router.post("/:id/submit", submitAttempt);
+const summaryLimiter = rateLimit({ ...base, name: "attempts-summary", windowMs: 60 * 1000, limit: 60, keyGenerator: userKey });
+router.get("/:id/summary", summaryLimiter, getSummary);
 router.post("/:id/proctor", proctorLimiter, logProctorEvent);
 
 module.exports = router;

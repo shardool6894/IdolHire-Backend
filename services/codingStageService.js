@@ -64,21 +64,19 @@ async function runSampleTests({ attemptId, stage, question, language, code }) {
   // A CodeRunnerError is an HttpError, so the error handler answers it with the runner's own status.
   const result = await judgeLib.judge({ language, code, coding: question.coding, scope: "samples" });
 
-  // Best-effort log for the recruiter's coding export
-  try {
-    const run = {
-      stage,
-      language,
-      status: `Samples ${result.passed}/${result.total} passed`,
-      error: result.passed !== result.total,
-      timeMs: Math.max(0, ...result.cases.map((c) => c.timeMs ?? 0)),
-      output: judgeLib.rationaleOf(result).slice(0, 2000),
-      at: new Date(),
-    };
-    await Attempt.updateOne({ _id: attemptId }, { $push: { codeRuns: { $each: [run], $slice: -200 } } });
-  } catch (err) {
-    console.error("Could not record test run:", err.message);
-  }
+  // Best-effort log for the recruiter's coding export; off the response path so the candidate isn't kept waiting.
+  const run = {
+    stage,
+    language,
+    status: `Samples ${result.passed}/${result.total} passed`,
+    error: result.passed !== result.total,
+    timeMs: Math.max(0, ...result.cases.map((c) => c.timeMs ?? 0)),
+    output: judgeLib.rationaleOf(result).slice(0, 2000),
+    at: new Date(),
+  };
+  Attempt.updateOne({ _id: attemptId }, { $push: { codeRuns: { $each: [run], $slice: -200 } } })
+    .exec()
+    .catch((err) => console.error("Could not record test run:", err.message));
 
   return judgeLib.publicResult(result);
 }

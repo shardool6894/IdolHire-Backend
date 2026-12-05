@@ -78,6 +78,7 @@ function limitsFor(coding, language) {
 
 // Small counting semaphore so a burst of final submits (a whole cohort finishing together) queues up here
 // instead of flooding the runner's queue.
+const PROBE_MIN_CASES = 6;
 const MAX_CONCURRENT = Number(process.env.JUDGE_CONCURRENCY) || 6;
 let active = 0;
 const waiting = [];
@@ -106,8 +107,9 @@ async function judge({ language, code, coding, scope = "all" }) {
   return withSlot(async () => {
     let raw = [];
     if (selected.length) {
-      if (COMPILED.has(language) && selected.length > 1) {
+      if (COMPILED.has(language) && selected.length >= PROBE_MIN_CASES) {
         // Each run compiles again, so find out about a compile error with one run instead of twenty.
+        // Small suites skip this: the extra round trip costs more (~1-2 s) than a few wasted compiles.
         const [first] = await runBatch({ language, code, stdins: [selected[0].input], limits });
         raw =
           first.statusId === STATUS.COMPILE_ERROR

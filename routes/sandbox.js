@@ -1,7 +1,7 @@
 // backend/routes/sandbox.js
 const express = require("express");
 const { HttpError } = require("../middleware/errorHandler");
-const rateLimit = require("express-rate-limit");
+const rateLimit = require("../middleware/rateLimit");
 const { requireAuthFast: requireAuth, requireRole } = require("../middleware/auth");
 const Attempt = require("../models/attempt");
 const { runCode } = require("../services/codeRunner");
@@ -16,6 +16,7 @@ const MAX_STDIN_CHARS = 2000;
 const MAX_OUTPUT_CHARS = 10_000;
 
 const runLimiter = rateLimit({
+  name: "sandbox-run",
   windowMs: 60 * 1000,
   limit: 20,
   standardHeaders: true,
@@ -23,6 +24,17 @@ const runLimiter = rateLimit({
   keyGenerator: (req) => String(req.user._id),
   handler: (req, res, next) => next(new HttpError(429, "You're running code too quickly. Wait a moment.")),
 });
+
+async function recordRun(candidate, language, result) {
+  const now = new Date();
+  const attempt = await Attempt.findOne({ candidate, submittedAt: { $exists: false }, expiresAt: { $gt: now } }).select("answers").lean();
+  if (!attempt) return;
+  const run = {
+    stage: attempt.answers.length, language, status: String(result.status ?? ""), error: !!result.error,
+    exitCode: result.exitCode ?? undefined, timeMs: result.timeMs ?? undefined, output: String(result.output ?? "").slice(0, 2000), at: now,
+  };
+  await Attempt.updateOne({ _id: attempt._id }, { $push: { codeRuns: { $each: [run], $slice: -200 } } });
+}
 
 router.use(requireAuth, requireRole("candidate"));
 
@@ -46,20 +58,9 @@ router.post("/execute", runLimiter, async (req, res) => {
   const result = await runCode({ language, code, stdin });
 
   // Keep the run for the recruiter's coding export, against the attempt that is running now (its current
-  // question is the one being worked on). Best effort: a failure here must never break running code.
-  try {
-    const now = new Date();
-    const attempt = await Attempt.findOne({ candidate: req.user._id, submittedAt: { $exists: false }, expiresAt: { $gt: now } }).select("answers");
-    if (attempt) {
-      const run = {
-        stage: attempt.answers.length, language, status: String(result.status ?? ""), error: !!result.error,
-        exitCode: result.exitCode ?? undefined, timeMs: result.timeMs ?? undefined, output: String(result.output ?? "").slice(0, 2000), at: now,
-      };
-      await Attempt.updateOne({ _id: attempt._id }, { $push: { codeRuns: { $each: [run], $slice: -200 } } });
-    }
-  } catch (err) {
-    console.error("Could not record code run:", err.message);
-  }
+  // question is the one being worked on). Off the response path and best effort: it must never slow down or
+  // break running code.
+  recordRun(req.user._id, language, result).catch((err) => console.error("Could not record code run:", err.message));
 
   res.json({ ...result, output: result.output.slice(0, MAX_OUTPUT_CHARS) });
 });

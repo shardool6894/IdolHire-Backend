@@ -1,9 +1,9 @@
-const bcrypt = require("bcryptjs");
+const { hashPassword, verifyPassword, needsRehash } = require("../services/password");
 const jwt = require("jsonwebtoken");
 const { OAuth2Client } = require("google-auth-library");
 const User = require("../models/user");
 const crypto = require("crypto");
-const { COOKIE_NAME, SESSION_IDLE_MS, invalidateUser } = require("../middleware/auth");
+const { COOKIE_NAME, SESSION_IDLE_MS, invalidateUser, tabIdOf } = require("../middleware/auth");
 const { logEvent } = require("../services/proctor");
 const { HttpError } = require("../middleware/errorHandler");
 const { trackLogin, trackLogout } = require("../services/sessionLog");
@@ -16,14 +16,9 @@ const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
 const ROLES = ["recruiter", "candidate"];
 const EMAIL_RE = /^[^\s@]+@([a-z0-9-]+\.)+[a-z]{2,}$/i;
-const SALT_ROUNDS = 12;
 const SESSION_DAYS = 7;
 const MAX_NAME = 100;
 const MAX_EMAIL = 254;
-
-// Compared against when the email doesn't exist, so login takes about the same
-// time whether or not the account is real (avoids leaking which emails exist).
-const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", SALT_ROUNDS);
 
 // COOKIE_DOMAIN / COOKIE_SAMESITE come from env (see config/security.js).
 const cookieBase = cookieOptions();
@@ -39,6 +34,7 @@ const isString = (v) => typeof v === "string";
 // (same browser signing in again). Otherwise the login is refused and logged.
 const startSession = trackLogin(async function startSession(req, res, user, status = 200) {
   const sid = crypto.randomUUID();
+  const tab = tabIdOf(req);
   if (user.role === "candidate") {
     let currentSid = null;
     try {
@@ -47,6 +43,7 @@ const startSession = trackLogin(async function startSession(req, res, user, stat
       /* no/invalid cookie */
     }
     const cutoff = new Date(Date.now() - SESSION_IDLE_MS);
+    const now = new Date();
     const claimed = await User.findOneAndUpdate(
       {
         _id: user._id,
@@ -57,12 +54,15 @@ const startSession = trackLogin(async function startSession(req, res, user, stat
           ...(currentSid ? [{ "session.id": currentSid }] : []),
         ],
       },
-      { $set: { session: { id: sid, lastSeenAt: new Date(), loggedInAt: new Date() } } }
+      { $set: { session: { id: sid, lastSeenAt: now, loggedInAt: now, ...(tab && { tab }) } } }
     );
     if (!claimed) {
       await logEvent({ userId: user._id, type: "multiple_login_attempt", details: "Login refused: account already has an active session", req });
       throw new HttpError(409, "This account is already signed in on another device or browser. Only one active session is allowed.", "SESSION_ACTIVE");
     }
+    // The claim succeeded, so this is the live session. Keep it on the in-memory user so the session log
+    // (services/sessionLog.js) does not have to read it back from the database.
+    user.session = { id: sid, lastSeenAt: now, loggedInAt: now, ...(tab && { tab }) };
   }
   if (user.role === "recruiter") {
     await User.updateOne({ _id: user._id }, { $push: { recruiterSessions: { $each: [{ id: sid, createdAt: new Date() }], $slice: -10 } } });
@@ -117,14 +117,14 @@ exports.register = async (req, res) => {
 
   const normalized = email.trim().toLowerCase();
   // Hash first so a duplicate email costs the same time as a new one.
-  const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
+  const passwordHash = await hashPassword(password, role);
 
   // Never reveal that an email is taken. If the person typed the existing account's own password they
   // simply get signed in; otherwise the response is a generic "check your email" with no session.
   const generic = () => res.status(202).json({ user: null, message: "If this email can be registered, you can now sign in." });
   const existing = await User.findOne({ email: normalized }).select("+passwordHash");
   if (existing) {
-    if (existing.passwordHash && existing.role === role && (await bcrypt.compare(password, existing.passwordHash))) {
+    if (existing.passwordHash && existing.role === role && (await verifyPassword(password, existing.passwordHash, role))) {
       return startSession(req, res, existing);
     }
     return generic();
@@ -154,12 +154,15 @@ exports.login = async (req, res) => {
   }
 
   const normalized = email.trim().toLowerCase();
-  if (await throttle.lockRemaining(normalized, req.ip)) {
+  // Independent reads: do them together (one database round trip instead of two).
+  const [locked, user] = await Promise.all([
+    throttle.lockRemaining(normalized, req.ip),
+    User.findOne({ email: normalized }).select("+passwordHash"),
+  ]);
+  if (locked) {
     throw new HttpError(429, "Too many failed attempts. Please try again later.", "ACCOUNT_LOCKED");
   }
-
-  const user = await User.findOne({ email: normalized }).select("+passwordHash");
-  const passwordOk = await bcrypt.compare(password, user?.passwordHash || DUMMY_HASH);
+  const passwordOk = await verifyPassword(password, user?.passwordHash, role);
 
   // Unknown email, Google-only account and wrong password all look the same.
   if (!user || !user.passwordHash || !passwordOk) {
@@ -167,7 +170,14 @@ exports.login = async (req, res) => {
     throw new HttpError(401, "Invalid email or password");
   }
   if (user.role !== role) return wrongRole(res, user.role);
-  await throttle.clear(normalized, req.ip);
+  // Housekeeping that the response does not depend on.
+  throttle.clear(normalized, req.ip).catch((err) => console.error(`Throttle clear failed: ${err.message}`));
+  if (needsRehash(user.passwordHash, user.role)) {
+    const old = user.passwordHash;
+    hashPassword(password, user.role)
+      .then((passwordHash) => User.updateOne({ _id: user._id, passwordHash: old }, { $set: { passwordHash } }))
+      .catch((err) => console.error(`Password rehash failed: ${err.message}`));
+  }
 
   return startSession(req, res, user);
 };
@@ -237,6 +247,15 @@ exports.googleAuth = async (req, res) => {
 };
 
 // GET /api/auth/me   (requireAuth runs first and sets req.user)
+// Called as a tab unloads so another tab can take over at once instead of after the idle window.
+exports.releaseTab = async (req, res) => {
+  if (req.user.role === "candidate" && req.tabId) {
+    await User.updateOne({ _id: req.user._id, "session.id": req.sessionId, "session.tab": req.tabId }, { $unset: { "session.tab": "" } });
+    invalidateUser(req.user._id);
+  }
+  res.status(204).end();
+};
+
 exports.me = (req, res) => res.json({ user: req.user.toPublic() });
 
 // POST /api/auth/logout
@@ -280,7 +299,7 @@ exports.forgotPassword = async (req, res) => {
 
   const user = await User.findOne({ email: email.trim().toLowerCase() }).select("+passwordHash");
   if (!user?.passwordHash) {
-    await bcrypt.hash("dummy-reset-work", SALT_ROUNDS); // stand-in for the token + DB writes of the real branch
+    await hashPassword("dummy-reset-work", "recruiter"); // stand-in for the token + DB writes of the real branch
     return done(() => res.json({ message }));
   }
 
@@ -335,10 +354,11 @@ exports.resetPassword = async (req, res) => {
   });
   if (!record) throw new HttpError(400, "This reset link is invalid or has expired.");
 
+  const owner = await User.findById(record.user).select("role");
   const user = await User.findByIdAndUpdate(
     record.user,
     {
-      $set: { passwordHash: await bcrypt.hash(password, SALT_ROUNDS), recruiterSessions: [] },
+      $set: { passwordHash: await hashPassword(password, owner?.role), recruiterSessions: [] },
       $unset: { session: "" }, // signs out every existing session, recruiter and candidate
     },
     { returnDocument: "after" }

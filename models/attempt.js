@@ -95,6 +95,8 @@ const attemptSchema = new mongoose.Schema(
 attemptSchema.index({ assessment: 1, candidate: 1 }, { unique: true });
 // Candidate-first lookups of the running attempt (services/proctor.js, routes/sandbox.js).
 attemptSchema.index({ candidate: 1, submittedAt: 1, expiresAt: 1 });
+// The results page lists one assessment's attempts newest first, one page at a time.
+attemptSchema.index({ assessment: 1, createdAt: -1 });
 // The grading sweeper looks for recently submitted attempts.
 attemptSchema.index({ submittedAt: 1 });
 

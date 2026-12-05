@@ -2,6 +2,7 @@ const Assessment = require("../models/assessment");
 const Attempt = require("../models/attempt");
 const QuestionSequence = require("../models/questionSequence");
 const { invalidateAssessment } = require("../services/assessmentCache");
+const { onInvalidate } = require("../services/cacheBus");
 const User = require("../models/user");
 const { sendResume, apiUrl } = require("../services/resume");
 const { aiInteractionRows, codingRows } = require("../services/exports");
@@ -26,6 +27,8 @@ const ownedCache = new Map(); // `${assessmentId}:${recruiterId}` -> { at, promi
 function dropOwned(assessmentId) {
   for (const k of ownedCache.keys()) if (k.startsWith(`${assessmentId}:`)) ownedCache.delete(k);
 }
+
+onInvalidate("assessment", dropOwned); // another API instance changed this assessment
 
 async function findOwnedCached(req) {
   const id = req.params.id;
@@ -97,7 +100,8 @@ exports.updateAssessmentStatus = async (req, res, next) => {
 exports.getResults = async (req, res, next) => {
   const assessment = await findOwned(req);
   if (!assessment) throw new HttpError(404, "Assessment not found");
-  res.json(await analyticsService.getAssessmentResults(assessment));
+  const { limit, skip, page } = parsePaging(req.query, { defaultLimit: 50, maxLimit: 200 });
+  res.json(await analyticsService.getAssessmentResults(assessment, { limit, skip, page }));
 };
 
 exports.downloadResultsCsv = async (req, res, next) => {

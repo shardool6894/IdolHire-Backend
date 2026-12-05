@@ -95,7 +95,7 @@ const recruiter = () => ({
 
 test("recruiter session: login stores sid, logout revokes the token immediately", async () => {
   const doc = { ...recruiter(), passwordHash: "hash" };
-  stub({ jsonwebtoken: fakeJwt, bcryptjs: { hashSync: () => "h", compare: async () => true, hash: async () => "h" }, "google-auth-library": { OAuth2Client: class {} },
+  stub({ jsonwebtoken: fakeJwt, "services/password": { hashPassword: async () => "h", verifyPassword: async () => true, needsRehash: () => false }, "google-auth-library": { OAuth2Client: class {} },
     "models/user": makeUserModel(doc), "models/passwordReset": {}, "services/loginThrottle": { lockRemaining: async () => 0, recordFailure: async () => {}, clear: async () => {} },
     "services/proctor": { logEvent: async () => {} }, "services/sessionLog": { trackLogin: (f) => f, trackLogout: (f) => f }, "services/mailer": {} });
   const auth = require("../controllers/auth");
@@ -118,7 +118,7 @@ test("recruiter session: login stores sid, logout revokes the token immediately"
 
 test("recruiter session: Google linking invalidates earlier JWTs and removes the old password", async () => {
   const doc = { ...recruiter(), passwordHash: "attacker-pw", googleId: undefined, authProvider: "local", recruiterSessions: [{ id: "old" }] };
-  stub({ jsonwebtoken: fakeJwt, bcryptjs: { hashSync: () => "h" }, "google-auth-library": { OAuth2Client: class { async verifyIdToken() { return { getPayload: () => ({ sub: "g1", email: "r@x.com", email_verified: true, name: "R" }) }; } } },
+  stub({ jsonwebtoken: fakeJwt, "services/password": { hashPassword: async () => "h", verifyPassword: async () => true, needsRehash: () => false }, "google-auth-library": { OAuth2Client: class { async verifyIdToken() { return { getPayload: () => ({ sub: "g1", email: "r@x.com", email_verified: true, name: "R" }) }; } } },
     "models/user": { ...makeUserModel(doc), findOne: () => ({ select: async () => doc }) }, "models/passwordReset": {}, "services/loginThrottle": {},
     "services/proctor": { logEvent: async () => {} }, "services/sessionLog": { trackLogin: (f) => f, trackLogout: (f) => f }, "services/mailer": {} });
   const auth = require("../controllers/auth");
@@ -135,7 +135,7 @@ test("recruiter session: Google linking invalidates earlier JWTs and removes the
 
 test("login: Google-linked account gets the same generic error as a wrong password", async () => {
   const doc = { ...recruiter(), passwordHash: undefined };
-  stub({ jsonwebtoken: fakeJwt, bcryptjs: { hashSync: () => "h", compare: async () => false }, "google-auth-library": { OAuth2Client: class {} },
+  stub({ jsonwebtoken: fakeJwt, "services/password": { hashPassword: async () => "h", verifyPassword: async () => false, needsRehash: () => false }, "google-auth-library": { OAuth2Client: class {} },
     "models/user": makeUserModel(doc), "models/passwordReset": {}, "services/loginThrottle": { lockRemaining: async () => 0, recordFailure: async () => {}, clear: async () => {} },
     "services/proctor": {}, "services/sessionLog": { trackLogin: (f) => f, trackLogout: (f) => f }, "services/mailer": {} });
   const auth = require("../controllers/auth");

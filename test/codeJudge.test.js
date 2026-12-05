@@ -116,14 +116,22 @@ test("time limit, runtime error and compile error get their own verdicts", async
   assert.strictEqual(judgeLib.scoreOf(broken), 0);
 });
 
-test("a compiled language is probed with one run before the rest are queued", async () => {
+test("a small compiled suite goes out as one batch", async () => {
   const broken = await judgeLib.judge({ language: "cpp", code: "broken", coding });
+  assert.strictEqual(seen.length, 4);
+  assert.ok(broken.cases.every((c) => c.verdict === "compile_error"));
+});
+
+test("a large compiled suite is probed with one run before the rest are queued", async () => {
+  const big = { ...coding, testCases: Array.from({ length: 8 }, (_, i) => ({ input: `${i}
+`, expected: String(i * 2) })) };
+  const broken = await judgeLib.judge({ language: "cpp", code: "broken", coding: big });
   assert.strictEqual(seen.length, 1);
-  assert.strictEqual(broken.cases.length, 4);
+  assert.strictEqual(broken.cases.length, 8);
   assert.ok(broken.cases.every((c) => c.verdict === "compile_error"));
   seen = [];
-  await judgeLib.judge({ language: "cpp", code: "good", coding });
-  assert.strictEqual(seen.length, 4);
+  await judgeLib.judge({ language: "cpp", code: "good", coding: big });
+  assert.strictEqual(seen.length, 8);
 });
 
 test("samples scope runs only sample cases, and the public view hides hidden data", async () => {

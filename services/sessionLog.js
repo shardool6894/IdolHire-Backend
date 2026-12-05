@@ -1,5 +1,4 @@
 const jwt = require("jsonwebtoken");
-const User = require("../models/user");
 const SessionLog = require("../models/sessionLog");
 const { COOKIE_NAME } = require("../middleware/auth");
 
@@ -21,17 +20,19 @@ function trackLogin(startSession) {
     const previous = user.session?.id ? { id: user.session.id, lastSeenAt: user.session.lastSeenAt } : null;
     const result = await startSession(req, res, user, status);
     if (user.role !== "candidate" || res.statusCode >= 400) return result;
-    await safely(async () => {
-      const fresh = await User.findById(user._id).select("session");
-      if (!fresh?.session?.id) return;
-      if (previous && previous.id !== fresh.session.id) {
-        await SessionLog.updateOne(
-          { sid: previous.id, loggedOutAt: { $exists: false } },
-          { $set: { loggedOutAt: previous.lastSeenAt ?? new Date(), endedBy: previous.lastSeenAt ? "timeout" : "replaced" } }
-        );
-      }
-      await SessionLog.create({ user: user._id, sid: fresh.session.id, loggedInAt: fresh.session.loggedInAt ?? new Date() });
-    });
+    // Written after the response is on its way: the sign-in log is for the recruiter's monitor, not for the candidate.
+    const session = user.session; // set by startSession once the claim succeeded
+    if (session?.id) {
+      safely(async () => {
+        if (previous && previous.id !== session.id) {
+          await SessionLog.updateOne(
+            { sid: previous.id, loggedOutAt: { $exists: false } },
+            { $set: { loggedOutAt: previous.lastSeenAt ?? new Date(), endedBy: previous.lastSeenAt ? "timeout" : "replaced" } }
+          );
+        }
+        await SessionLog.create({ user: user._id, sid: session.id, loggedInAt: session.loggedInAt ?? new Date() });
+      });
+    }
     return result;
   };
 }

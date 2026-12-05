@@ -15,7 +15,7 @@ Module._load = function (req, ...a) {
     return { Schema, models: {}, model: (name, schema) => ({ schema, findOne: () => Object.assign(Promise.resolve(null), { select: async () => null }), findOneAndUpdate: async () => ({}), create: async (d) => (created.push(d), { id: "u1", role: d.role, toPublic: () => ({ name: d.name }) }) }) };
   }
   if (req === "dotenv") return { config() {} };
-  if (req === "bcryptjs") return { hashSync: () => "h", hash: async () => "h", compare: async () => false };
+  if (req === "bcrypt") return { hash: async () => "h", compare: async () => false, getRounds: () => 10 };
   if (req === "jsonwebtoken") return { sign: () => "t", verify: () => ({}) };
   if (req === "google-auth-library") return { OAuth2Client: class {} };
   return orig.call(this, req, ...a);

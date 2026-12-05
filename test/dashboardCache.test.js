@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const Attempt = require("../models/attempt");
 const ProctorEvent = require("../models/proctorEvent");
 const SessionLog = require("../models/sessionLog");
+const User = require("../models/user");
 const { getDashboardData, listPaginatedStudents, _cacheSize } = require("../services/assessmentAnalyticsService");
 
 // Each test uses its own assessment id: the cache is module-level and keyed by assessment.
@@ -14,18 +15,20 @@ const fakeAssessment = () => ({
   toPublic: () => ({}),
 });
 
-const attemptRow = {
+// What loadAttemptSummaries gets back from the aggregation (counts instead of answers) and from the user lookup.
+const attemptRow = () => ({
   _id: "attempt-1",
-  candidate: { _id: "user-1", name: "Asha", email: "asha@example.com", session: {} },
+  candidate: "user-1",
   startedAt: new Date("2026-01-01T10:00:00Z"),
   expiresAt: new Date("2026-01-01T11:00:00Z"),
   submittedAt: new Date("2026-01-01T10:30:00Z"),
-  answers: ["a"],
-  aiUsedStages: [],
-};
+  answered: 1,
+  aiUsed: 0,
+});
+const userRow = { _id: "user-1", name: "Asha", email: "asha@example.com", session: {} };
 
-// Replaces the three DB calls the loader makes. Returns { loads } so tests can count real loads
-// (one Attempt.find per load).
+// Replaces the DB calls the loader makes. Returns { loads } so tests can count real loads
+// (one Attempt.aggregate per load).
 function stubDb(t, { fail = false } = {}) {
   const state = { loads: 0, fail };
   const chainOf = (rows) => {
@@ -38,13 +41,12 @@ function stubDb(t, { fail = false } = {}) {
     };
     return chain;
   };
-  t.mock.method(Attempt, "find", () => {
+  t.mock.method(Attempt, "aggregate", async () => {
     state.loads++;
-    return chainOf(() => {
-      if (state.fail) throw new Error("db down");
-      return [attemptRow];
-    });
+    if (state.fail) throw new Error("db down");
+    return [attemptRow()];
   });
+  t.mock.method(User, "find", () => chainOf(() => [userRow]));
   t.mock.method(ProctorEvent, "aggregate", async () => []);
   t.mock.method(SessionLog, "find", () => chainOf(() => []));
   return state;

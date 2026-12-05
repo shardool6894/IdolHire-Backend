@@ -2,7 +2,7 @@ const express = require("express");
 const { validateIdParams } = require("../middleware/validate");
 const multer = require("multer");
 const { HttpError } = require("../middleware/errorHandler");
-const rateLimit = require("express-rate-limit");
+const rateLimit = require("../middleware/rateLimit");
 const {
   getProfile,
   updateProfile,
@@ -36,6 +36,7 @@ function receiveResume(req, res, next) {
 }
 
 const uploadLimiter = rateLimit({
+  name: "candidates-upload",
   windowMs: 15 * 60 * 1000,
   limit: 20,
   standardHeaders: true,
@@ -46,6 +47,7 @@ const uploadLimiter = rateLimit({
 
 // Candidates can only reply to recruiters who wrote first, but cap it anyway.
 const replyLimiter = rateLimit({
+  name: "candidates-reply",
   windowMs: 15 * 60 * 1000,
   limit: 60,
   standardHeaders: true,

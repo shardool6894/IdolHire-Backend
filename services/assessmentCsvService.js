@@ -1,4 +1,5 @@
 const Attempt = require("../models/attempt");
+const User = require("../models/user");
 const { maxScoreFor, usesAiSplit } = require("../config/interviewTypes");
 const { totalScore, attemptStatus, splitBreakdown } = require("./assessmentAnalyticsService");
 
@@ -14,24 +15,51 @@ const formatDuration = (from, to) => {
   return `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, "0")}s`;
 };
 
-function sendCsv(res, filename, header, rows) {
-  const lines = [header.map(csvCell).join(","), ...rows.map((r) => r.map(csvCell).join(","))];
+const csvLine = (cells) => cells.map(csvCell).join(",");
+
+// Streams the file instead of building it in memory: an export of 10,000 attempts with full answers is hundreds of MB.
+// `writeRows(write)` calls write(rows) for each batch.
+async function streamCsv(res, filename, header, writeRows) {
   res.set({
     "Content-Type": "text/csv; charset=utf-8",
     "Content-Disposition": `attachment; filename="${filename}.csv"`,
     "Cache-Control": "no-store",
   });
-  res.send("\uFEFF" + lines.join("\r\n") + "\r\n");
+  res.write("\uFEFF" + csvLine(header) + "\r\n");
+  try {
+    await writeRows((rows) => rows.length && res.write(rows.map(csvLine).join("\r\n") + "\r\n"));
+  } catch (err) {
+    // Headers are already sent, so the best we can do is end the stream; the client sees a truncated file.
+    console.error(`CSV export failed: ${err.message}`);
+  }
+  res.end();
 }
 
 const MAX_EXPORT_ATTEMPTS = 10000;
+const PAGE = 500;
+
+// Attempts of an assessment in pages of PAGE (oldest first), each with its candidate document (null if deleted).
+// Memory stays bounded by one page, whatever the assessment size.
+async function eachAttemptPage(assessmentId, { select, userFields }, handle) {
+  let last = null;
+  let seen = 0;
+  while (seen < MAX_EXPORT_ATTEMPTS) {
+    const page = await Attempt.find({ assessment: assessmentId, ...(last && { _id: { $gt: last } }) })
+      .select(select)
+      .sort({ _id: 1 })
+      .limit(Math.min(PAGE, MAX_EXPORT_ATTEMPTS - seen))
+      .lean();
+    if (!page.length) return;
+    last = page.at(-1)._id;
+    seen += page.length;
+    const users = await User.find({ _id: { $in: page.map((a) => a.candidate) } }).select(userFields).lean();
+    const byId = new Map(users.map((u) => [String(u._id), u]));
+    await handle(page.map((a) => ({ ...a, candidate: byId.get(String(a.candidate)) ?? null })));
+    if (page.length < PAGE) return;
+  }
+}
 
 async function sendResultsCsv(res, assessment) {
-  const attempts = await Attempt.find({ assessment: assessment._id })
-    .populate("candidate", "email name")
-    .sort({ createdAt: 1 })
-    .limit(MAX_EXPORT_ATTEMPTS);
-
   const now = new Date();
   const effective = assessment.effectiveQuestions();
   const total = effective.length;
@@ -45,7 +73,7 @@ async function sendResultsCsv(res, assessment) {
     "AI questions asked", "AI tokens used",
   ];
 
-  const rows = attempts.map((a) => {
+  const toRow = (a) => {
     const breakdown = splitBreakdown(a, effective, assessment.typeOfInterview);
     return [
       a.candidate?._id ?? "",
@@ -65,20 +93,24 @@ async function sendResultsCsv(res, assessment) {
       a.helperMessages.filter((m) => m.role === "candidate").length,
       a.aiTokensUsed ?? 0,
     ];
-  });
+  };
 
-  sendCsv(res, `results-${assessment.token ?? assessment._id}`, header, rows);
+  await streamCsv(res, `results-${assessment.token ?? assessment._id}`, header, (write) =>
+    eachAttemptPage(
+      assessment._id,
+      { select: "candidate startedAt submittedAt expiresAt answers evaluations aiUsedStages helperMessages aiTokensUsed", userFields: "email name" },
+      (page) => write(page.map(toRow))
+    )
+  );
 }
 
 async function sendAttemptExportCsv(res, assessment, { buildRows, suffix, header, mapRow }) {
   const questions = assessment.effectiveQuestions();
-  const attempts = await Attempt.find({ assessment: assessment._id })
-    .populate("candidate", "name")
-    .sort({ createdAt: 1 })
-    .limit(MAX_EXPORT_ATTEMPTS);
-
-  const rows = attempts.flatMap((a) => buildRows(a, questions).map((r) => mapRow(a, r)));
-  sendCsv(res, `${suffix}-${assessment.token ?? assessment._id}`, header, rows);
+  await streamCsv(res, `${suffix}-${assessment.token ?? assessment._id}`, header, (write) =>
+    eachAttemptPage(assessment._id, { select: "", userFields: "name" }, (page) =>
+      write(page.flatMap((a) => buildRows(a, questions).map((r) => mapRow(a, r))))
+    )
+  );
 }
 
 module.exports = {

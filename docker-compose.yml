@@ -1,4 +1,5 @@
-# API + AI service. Start with:  docker compose up -d --build
+# API (scalable) behind an nginx load balancer, AI service and Redis. Start with:  docker compose up -d --build
+#  - More API instances:  docker compose up -d --scale api=4   (Redis keeps rate limits and caches consistent)
 #  - MongoDB is NOT here: set MONGODB_URI in .env (e.g. your Atlas connection string).
 #  - Judge0 is NOT here on purpose: it needs privileged containers, so it runs as its own compose project
 #    (deploy/judge0). The two projects talk over the shared "idolhire-net" network:
@@ -13,23 +14,48 @@ services:
       # Service names on the compose networks (override whatever .env says).
       AI_SERVICE_URL: "http://ai:8100"
       JUDGE0_URL: "http://judge0:2358" # JUDGE0_AUTH_TOKEN / JUDGE0_AUTH_HEADER still come from .env
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-1}" # the nginx proxy is one hop; without it every client looks like the proxy to the rate limiters
+      REDIS_URL: "redis://redis:6379" # shared rate limits and cache invalidation across instances
       PORT: "8000"
-    ports:
-      - "8000:8000"
+    # No published port: clients reach the API through the proxy service below, which spreads load over every replica.
+    expose:
+      - "8000"
     depends_on:
       ai:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     networks: [default, idolhire]
     restart: unless-stopped
 
+  proxy:
+    image: nginx:1.27-alpine
+    ports:
+      - "8000:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  # Only counters and short-lived cache notices live here, so nothing is persisted.
+  redis:
+    image: redis:7.2.4
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
   ai:
     build: ../AI
+    # GROQ_API_KEY and the LLM_* limits live in AI/.env; the environment block below overrides them where set.
+    env_file: ../AI/.env
     environment:
       # Read from .env next to this file. Must be the same value the api container uses (it refuses to start without it).
       AI_SERVICE_KEY: "${AI_SERVICE_KEY:?set AI_SERVICE_KEY in .env}"
-      GROQ_API_KEY: "${GROQ_API_KEY:-}"
-      GROQ_MODEL: "${GROQ_MODEL:-openai/gpt-oss-20b}"
-      GROQ_SMART_MODEL: "${GROQ_SMART_MODEL:-openai/gpt-oss-120b}"
     # Not published to the host: only the api container can reach it.
     expose:
       - "8100"

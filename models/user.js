@@ -74,6 +74,7 @@ const userSchema = new mongoose.Schema(
       id: { type: String },
       lastSeenAt: { type: Date },
       loggedInAt: { type: Date },
+      tab: { type: String }, // id of the one browser tab that may use this session (X-Tab-Id)
     },
     // Recruiters may be signed in on several devices: each live login has an id (embedded in its JWT).
     // A token whose id isn't listed here is rejected, so logout / password change / Google linking

@@ -20,7 +20,7 @@ const {
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 const SUBMIT_GRACE_MS = 30 * 1000;
-const GRADING_WAIT_MS = Number(process.env.GRADING_WAIT_MS) || 15 * 1000;
+const GRADING_WAIT_MS = Number(process.env.GRADING_WAIT_MS) || 4 * 1000; // the results screen polls /summary for the rest
 const MAX_ANSWER_CHARS = 4000;
 const MAX_HELPER_MESSAGE_CHARS = 500;
 const MAX_HELPER_QUESTIONS_PER_STAGE = 10;
@@ -404,6 +404,24 @@ exports.submitAttempt = async (req, res) => {
     new Promise((resolve) => setTimeout(resolve, GRADING_WAIT_MS, null).unref()),
   ]);
   res.json({ submitted: true, results: results ?? pending });
+};
+
+// GET /api/attempts/:id/summary
+// The feedback after a submit. AI grading can lag behind (provider rate limits), so the results screen asks
+// again every few seconds until `ready` instead of the submit request holding the candidate.
+exports.getSummary = async (req, res) => {
+  const attempt = await findCandidateAttempt(req, "submittedAt overallFeedback improvementAreas helperMessages aiTokensUsed");
+  if (!attempt.submittedAt) throw new HttpError(409, "This attempt hasn't been submitted");
+  const flagTotal = await ProctorEvent.countDocuments({ attempt: attempt._id, type: { $ne: "window_focus" } });
+  res.json({
+    ready: Boolean(attempt.overallFeedback),
+    results: {
+      overallFeedback: attempt.overallFeedback ?? null,
+      improvementAreas: attempt.improvementAreas ?? [],
+      flags: { total: flagTotal },
+      aiUsage: { questionsAsked: attempt.helperMessages.filter((m) => m.role === "candidate").length, tokensUsed: attempt.aiTokensUsed ?? 0 },
+    },
+  });
 };
 
 // POST /api/attempts/:id/run-tests

@@ -8,6 +8,7 @@
 // reach the other instances.
 const Assessment = require("../models/assessment");
 const QuestionSequence = require("../models/questionSequence");
+const { onInvalidate, publishInvalidate } = require("./cacheBus");
 
 const BY_ID_TTL_MS = 30_000;
 const BY_TOKEN_TTL_MS = 10_000; // joins check status/schedule, so keep this short
@@ -48,10 +49,16 @@ const getAssessmentById = (id) => byId.get(String(id), () => hydrate(Assessment.
 const getOpenAssessmentByToken = (token) =>
   byToken.get(token, () => hydrate(Assessment.findOne({ token, status: "OPEN" }).populate("questionSequence")));
 
-// Call after any write to an assessment (status, schedule, ...).
-function invalidateAssessment(id) {
+const dropAssessment = (id) => {
   byId.map.delete(String(id));
   byToken.map.clear(); // tokens are cheap to reload; clearing avoids tracking id -> token
+};
+onInvalidate("assessment", dropAssessment); // another API instance changed this assessment
+
+// Call after any write to an assessment (status, schedule, ...): drops it here and tells the other instances.
+function invalidateAssessment(id) {
+  dropAssessment(id);
+  publishInvalidate("assessment", id);
 }
 
 module.exports = { getAssessmentById, getOpenAssessmentByToken, invalidateAssessment };

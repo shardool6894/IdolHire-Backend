@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 const { HttpError } = require("./errorHandler");
 const User = require("../models/user");
+const { onInvalidate, publishInvalidate } = require("../services/cacheBus");
 
 const COOKIE_NAME = "token";
 // No request for this long = the session is dead and the account can sign in elsewhere.
@@ -15,8 +16,11 @@ const USER_CACHE_MS = 5000;
 const MAX_CACHED_USERS = 20000;
 const userCache = new Map(); // user id -> { at, promise of the lean user }
 
+const dropUser = (id) => userCache.delete(String(id));
+onInvalidate("user", dropUser); // another API instance changed this user's session
 function invalidateUser(id) {
-  userCache.delete(String(id));
+  dropUser(id);
+  publishInvalidate("user", id);
 }
 
 async function loadUser(id, cached) {
@@ -33,6 +37,30 @@ async function loadUser(id, cached) {
   const raw = await entry.promise;
   return raw ? User.hydrate(raw) : null;
 }
+
+// Tabs of one browser share the login cookie, so the session id alone cannot tell them apart. The frontend sends a
+// per-tab id (X-Tab-Id); the first tab to use a session owns it, and any other tab is refused until the owner has
+// been silent for SESSION_IDLE_MS (closed, crashed, asleep) or released it on unload.
+const tabIdOf = (req) => {
+  const tab = req.headers?.["x-tab-id"];
+  return typeof tab === "string" && /^[\w-]{8,64}$/.test(tab) ? tab : null;
+};
+
+async function claimTab(user, sid, tab) {
+  const owner = user.session.tab ?? null;
+  const seen = user.session.lastSeenAt?.getTime() ?? 0;
+  if (owner && Date.now() - seen <= SESSION_IDLE_MS) throw otherTab();
+  const now = new Date();
+  // Compare-and-set on the owner we saw, so two tabs racing for a free session cannot both win.
+  const res = await User.updateOne({ _id: user._id, "session.id": sid, "session.tab": owner }, { $set: { "session.tab": tab, "session.lastSeenAt": now } });
+  if (!res.modifiedCount) throw otherTab();
+  user.session.tab = tab;
+  user.session.lastSeenAt = now;
+  invalidateUser(user._id); // other API instances and the local cache must see the new owner
+}
+
+const otherTab = () =>
+  new HttpError(423, "This account is open in another tab or window. Close it there, or wait a couple of minutes, then try again.", "SESSION_OTHER_TAB");
 
 // Reads the JWT from the httpOnly cookie (or an "Authorization: Bearer" header),
 // loads the user, and attaches it to req.user.
@@ -55,6 +83,9 @@ async function authenticate(req, res, next, cached) {
       if (!payload.sid || payload.sid !== user.session?.id) {
         throw new HttpError(401, "This session is no longer active.", "SESSION_INVALID");
       }
+      const tab = tabIdOf(req);
+      if (tab && user.session.tab !== tab) await claimTab(user, payload.sid, tab);
+      req.tabId = tab;
       const seen = user.session.lastSeenAt?.getTime() ?? 0;
       if (Date.now() - seen > TOUCH_EVERY_MS) {
         const touched = new Date();
@@ -94,4 +125,4 @@ const requireRole =
   (req, res, next) =>
     roles.includes(req.user?.role) ? next() : next(new HttpError(403, "Forbidden"));
 
-module.exports = { SESSION_IDLE_MS, COOKIE_NAME, requireAuth, requireAuthFast, requireRole, invalidateUser };
+module.exports = { tabIdOf, SESSION_IDLE_MS, COOKIE_NAME, requireAuth, requireAuthFast, requireRole, invalidateUser };

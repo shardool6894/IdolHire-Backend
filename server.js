@@ -1,3 +1,6 @@
+// Hashing and file reads share libuv's thread pool (default 4 threads); give it room before anything uses it.
+process.env.UV_THREADPOOL_SIZE ||= "8";
+
 require("dotenv").config();
 
 const express = require("express");
@@ -9,6 +12,8 @@ const { errorHandler, HttpError } = require("./middleware/errorHandler");
 const { requireObjectBody } = require("./middleware/validate");
 const { originGuard } = require("./middleware/csrf");
 const { startGradingSweeper } = require("./services/gradingSweeper");
+const { startCacheBus } = require("./services/cacheBus");
+const { warnIfUnshared } = require("./services/redis");
 const { allowedOrigins: getAllowedOrigins, trustProxyHops } = require("./config/security");
 
 const required = ["MONGODB_URI", "JWT_SECRET", "GOOGLE_CLIENT_ID", "CLIENT_ORIGIN"];
@@ -46,6 +51,18 @@ if (hops > 0) app.set("trust proxy", hops);
 
 // ---------- middleware ----------
 app.use(helmet());
+// Name slow requests in the log so "it feels slow" can be traced to a route. SLOW_REQUEST_MS=0 turns it off.
+const SLOW_REQUEST_MS = Number(process.env.SLOW_REQUEST_MS ?? 500);
+if (SLOW_REQUEST_MS > 0) {
+  app.use((req, res, next) => {
+    const started = process.hrtime.bigint();
+    res.on("finish", () => {
+      const ms = Number(process.hrtime.bigint() - started) / 1e6;
+      if (ms >= SLOW_REQUEST_MS) console.warn(`slow request: ${req.method} ${req.originalUrl.split("?")[0]} -> ${res.statusCode} in ${Math.round(ms)} ms`);
+    });
+    next();
+  });
+}
 app.use(
   cors({
     origin(origin, callback) {
@@ -56,7 +73,8 @@ app.use(
     },
     credentials: true, // required for the auth cookie to be sent cross-origin
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Tab-Id"],
+    maxAge: 600, // let browsers cache the preflight (the X-Tab-Id header makes every request preflighted)
   })
 );
 // CSRF: state-changing requests must come from one of our frontends (Origin/Referer check).
@@ -103,6 +121,8 @@ async function start() {
     console.log("MongoDB connected");
     server = app.listen(PORT, () => console.log(`API running on http://localhost:${PORT}`));
     startGradingSweeper();
+    startCacheBus();
+    warnIfUnshared();
   } catch (err) {
     console.error("Failed to start:", err.message);
     process.exit(1);

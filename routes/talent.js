@@ -1,7 +1,7 @@
 const express = require("express");
 const { validateIdParams } = require("../middleware/validate");
 const { HttpError } = require("../middleware/errorHandler");
-const rateLimit = require("express-rate-limit");
+const rateLimit = require("../middleware/rateLimit");
 const {
   searchCandidates,
   listConversations,
@@ -17,6 +17,7 @@ validateIdParams(router, "candidateId");
 
 // Search fires (debounced) as the recruiter types, so this is generous.
 const searchLimiter = rateLimit({
+  name: "talent-search",
   windowMs: 60 * 1000,
   limit: 120,
   standardHeaders: true,
@@ -27,6 +28,7 @@ const searchLimiter = rateLimit({
 
 // Messages land in a candidate's inbox, so cap how fast one recruiter can send.
 const sendLimiter = rateLimit({
+  name: "talent-send",
   windowMs: 15 * 60 * 1000,
   limit: 60,
   standardHeaders: true,

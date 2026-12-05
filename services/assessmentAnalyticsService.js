@@ -1,6 +1,7 @@
 const Attempt = require("../models/attempt");
 const ProctorEvent = require("../models/proctorEvent");
 const SessionLog = require("../models/sessionLog");
+const User = require("../models/user");
 const { SESSION_IDLE_MS } = require("../middleware/auth");
 const { compare } = require("./comparison");
 const { maxScoreFor, sectionOf, usesAiSplit, isAiAllowed } = require("../config/interviewTypes");
@@ -19,12 +20,13 @@ function attemptStatus(attempt, now = new Date()) {
 function splitBreakdown(attempt, questions, typeOfInterview) {
   if (!usesAiSplit(typeOfInterview)) return null;
 
+  const answeredCount = attempt.answered ?? attempt.answers.length; // summaries carry the count instead of the answers
   const part = (section) => {
     const idx = questions.map((_, i) => i).filter((i) => sectionOf(questions, i) === section);
     const evals = attempt.evaluations.filter((e) => idx.includes(e.stage));
     return {
       total: idx.length,
-      answered: idx.filter((i) => i < attempt.answers.length).length,
+      answered: idx.filter((i) => i < answeredCount).length,
       score: evals.length ? evals.reduce((s, e) => s + e.score, 0) : null,
       maxScore: maxScoreFor(idx.map((i) => questions[i])),
       aiQuestionsUsed: idx.filter((i) => attempt.aiUsedStages.includes(i)).length,
@@ -37,6 +39,32 @@ function splitBreakdown(attempt, questions, typeOfInterview) {
 // Hard ceilings so one huge assessment can't pull the whole collection into memory.
 const MAX_ATTEMPTS = 5000;
 const MAX_SESSION_LOGS = 20000;
+
+// Attempts for an assessment WITHOUT their answers: the database counts them ($size) and sends back a number.
+// Answers can be thousands of characters each, so loading them just to count them moved hundreds of MB for 5,000
+// attempts. Each row carries `answered` and `aiUsed` counts, plus the candidate document (null if deleted).
+async function loadAttemptSummaries(assessmentId, { extra = {}, userFields, sort, skip = 0, limit = MAX_ATTEMPTS } = {}) {
+  const pipeline = [{ $match: { assessment: assessmentId } }];
+  if (sort) pipeline.push({ $sort: sort });
+  if (skip) pipeline.push({ $skip: skip });
+  pipeline.push(
+    { $limit: Math.min(limit, MAX_ATTEMPTS) },
+    {
+      $project: {
+        candidate: 1, startedAt: 1, expiresAt: 1, submittedAt: 1,
+        answered: { $size: { $ifNull: ["$answers", []] } },
+        aiUsed: { $size: { $ifNull: ["$aiUsedStages", []] } },
+        ...extra,
+      },
+    }
+  );
+  const attempts = await Attempt.aggregate(pipeline, { allowDiskUse: true });
+  const ids = [...new Set(attempts.map((a) => String(a.candidate)))];
+  const users = ids.length ? await User.find({ _id: { $in: ids } }).select(userFields).lean() : [];
+  const byId = new Map(users.map((u) => [String(u._id), u]));
+  for (const a of attempts) a.candidate = byId.get(String(a.candidate)) ?? null;
+  return attempts;
+}
 
 async function aggregateFlagCounts(attempts) {
   if (!attempts.length) return {};
@@ -51,7 +79,11 @@ async function loadSessionsByAttempt(attempts) {
   const ids = [...new Set(attempts.map((a) => String(a.candidate?._id ?? a.candidate)).filter(Boolean))];
   if (!ids.length) return {};
 
-  const logs = await SessionLog.find({ user: { $in: ids } }).sort({ loggedInAt: -1 }).limit(MAX_SESSION_LOGS).lean();
+  const logs = await SessionLog.find({ user: { $in: ids } })
+    .select("user loggedInAt loggedOutAt endedBy")
+    .sort({ loggedInAt: -1 })
+    .limit(MAX_SESSION_LOGS)
+    .lean();
   logs.reverse(); // newest MAX_SESSION_LOGS, oldest first
   const byUser = {};
   for (const l of logs) (byUser[String(l.user)] ||= []).push(l);
@@ -143,11 +175,7 @@ function derive(rows) {
 
 async function computeStudentRows(assessment) {
   const total = assessment.effectiveQuestions().length;
-  const attempts = await Attempt.find({ assessment: assessment._id })
-    .select("candidate startedAt expiresAt submittedAt answers aiUsedStages")
-    .populate("candidate", "name email session")
-    .limit(MAX_ATTEMPTS)
-    .lean();
+  const attempts = await loadAttemptSummaries(assessment._id, { userFields: "name email session" });
 
   const [flagCounts, sessions] = await Promise.all([
     aggregateFlagCounts(attempts),
@@ -180,19 +208,27 @@ async function computeStudentRows(assessment) {
       submittedAt: a.submittedAt ?? null,
       status,
       online,
-      answered: a.answers.length,
+      answered: a.answered,
       total,
-      aiQuestionsUsed: a.aiUsedStages.length,
+      aiQuestionsUsed: a.aiUsed,
       flags: flagCounts[String(a._id)] ?? 0,
     };
   });
 }
 
-async function getAssessmentResults(assessment) {
-  const attempts = await Attempt.find({ assessment: assessment._id })
-    .populate("candidate", "email name profile.headline profile.location profile.resume.filename")
-    .sort({ createdAt: -1 })
-    .limit(MAX_ATTEMPTS);
+// One page of results, newest first. Only the attempts on the page are read (the {assessment, createdAt} index
+// serves the sort), so the cost does not grow with the number of candidates.
+async function getAssessmentResults(assessment, { skip = 0, limit = 50, page = 1 } = {}) {
+  const [attempts, totalAttempts] = await Promise.all([
+    loadAttemptSummaries(assessment._id, {
+      extra: { evaluations: 1, aiUsedStages: 1, createdAt: 1 },
+      userFields: "email name profile.headline profile.location profile.resume.filename",
+      sort: { createdAt: -1, _id: -1 },
+      skip,
+      limit,
+    }),
+    Attempt.countDocuments({ assessment: assessment._id }),
+  ]);
 
   const flagCounts = await aggregateFlagCounts(attempts);
   const now = new Date();
@@ -201,6 +237,9 @@ async function getAssessmentResults(assessment) {
 
   return {
     assessment: assessment.toPublic(),
+    total: totalAttempts,
+    page,
+    pages: Math.max(1, Math.ceil(totalAttempts / limit)),
     results: attempts.map((a) => ({
       id: a._id,
       email: a.candidate?.email ?? "(deleted user)",
@@ -209,7 +248,7 @@ async function getAssessmentResults(assessment) {
       location: a.candidate?.profile?.location || null,
       hasResume: !!a.candidate?.profile?.resume?.filename,
       status: attemptStatus(a, now),
-      answered: a.answers.length,
+      answered: a.answered,
       total,
       score: totalScore(a),
       maxScore: maxScoreFor(effective),
@@ -318,6 +357,8 @@ async function getComparisonData(assessments, scope) {
     assessment: { $in: assessments.map((a) => a._id) },
     "answers.0": { $exists: true },
   })
+    // Only what compare() reads: codeRuns and testResults can be hundreds of KB per attempt.
+    .select("assessment startedAt answers answeredAt evaluations aiUsedStages helperMessages aiTokensUsed")
     .limit(MAX_ATTEMPTS * 5)
     .lean();
 

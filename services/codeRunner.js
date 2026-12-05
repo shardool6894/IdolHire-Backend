@@ -18,7 +18,11 @@
 // and with the network switched off, so the limits do not depend on how the runner happens to be configured.
 
 const REQUEST_TIMEOUT_MS = 20_000;
-const POLL_INTERVAL_MS = 600;
+// Results usually land within ~1 s, so the first look comes early and the gap widens up to POLL_MAX_MS.
+// A flat 600 ms delay added up to 0.6 s to every run; Judge0's own wait=true mode checks only once a second.
+const POLL_FIRST_MS = 150;
+const POLL_MAX_MS = 600;
+const pollDelay = (n) => Math.min(POLL_MAX_MS, Math.round(POLL_FIRST_MS * 1.5 ** n));
 const POLL_BUDGET_MS = 15_000;
 const LANGUAGE_CACHE_MS = 60 * 60 * 1000;
 const BATCH_SIZE = 20; // Judge0's default MAX_SUBMISSION_BATCH_SIZE
@@ -69,6 +73,7 @@ function assertRunnerAllowed() {
     throw new CodeRunnerError("The code runner isn't configured.", 503);
   }
 }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const encode = (text) => Buffer.from(text, "utf8").toString("base64");
 const decode = (b64) => (typeof b64 === "string" ? Buffer.from(b64, "base64").toString("utf8") : "");
 
@@ -157,30 +162,25 @@ function limitFields(limits = {}) {
 const statusIdOf = (r) => r?.status?.id ?? r?.status_id;
 const isFinished = (r) => r && statusIdOf(r) > 2;
 
-// Creates the submission. Asks Judge0 to hold the request until the run finishes (wait=true); if the instance
-// has switched that off, creates it normally and polls for the result instead.
+// Creates the submission and polls until it finishes. wait=true is avoided on purpose: Judge0 holds that request
+// open and re-checks only once a second, which made a 40 ms program take 2 s end to end.
 async function submit(payload) {
-  const send = (query) => call(`/submissions?base64_encoded=true${query}`, { method: "POST", body: JSON.stringify(payload) });
-
-  let res = await send("&wait=true");
+  const res = await call("/submissions?base64_encoded=true", { method: "POST", body: JSON.stringify(payload) });
   if (res.status === 400) {
     const text = await res.text().catch(() => "");
-    if (!/wait/i.test(text)) {
-      console.error(`Judge0 /submissions -> 400: ${text.slice(0, 300)}`);
-      throw new CodeRunnerError("The code runner rejected that request.", 400);
-    }
-    res = await send(""); // wait not allowed here
+    console.error(`Judge0 /submissions -> 400: ${text.slice(0, 300)}`);
+    throw new CodeRunnerError("The code runner rejected that request.", 400);
   }
   if (!res.ok) await fail(res, "/submissions");
 
-  const result = await res.json().catch(() => ({}));
-  if (isFinished(result)) return result;
-  if (!result.token) throw new CodeRunnerError("The code runner isn't available right now.");
+  const created = await res.json().catch(() => ({}));
+  if (isFinished(created)) return created;
+  if (!created.token) throw new CodeRunnerError("The code runner isn't available right now.");
 
   const deadline = Date.now() + POLL_BUDGET_MS;
-  while (Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-    const poll = await call(`/submissions/${encodeURIComponent(result.token)}?base64_encoded=true`);
+  for (let n = 0; Date.now() < deadline; n++) {
+    await sleep(pollDelay(n));
+    const poll = await call(`/submissions/${encodeURIComponent(created.token)}?base64_encoded=true`);
     if (!poll.ok) await fail(poll, "/submissions/:token");
     const latest = await poll.json().catch(() => ({}));
     if (isFinished(latest)) return latest;
@@ -234,8 +234,6 @@ async function runCode({ language, code, stdin, limits }) {
 
 // ---------- many runs of the same program (one per test case) ----------
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 // POST /submissions/batch with a couple of retries when the runner says its queue is full or busy.
 async function createBatch(submissions) {
   for (let attempt = 0; ; attempt++) {
@@ -260,7 +258,8 @@ async function createBatch(submissions) {
 async function collectBatch(tokens) {
   const done = new Map();
   const deadline = Date.now() + BATCH_POLL_BUDGET_MS;
-  while (done.size < tokens.length) {
+  for (let n = 0; done.size < tokens.length; n++) {
+    await sleep(pollDelay(n));
     if (Date.now() > deadline) throw new CodeRunnerError("The code runner took too long to respond.");
     const pending = tokens.filter((t) => !done.has(t));
     const res = await call(`/submissions/batch?base64_encoded=true&fields=*&tokens=${pending.map(encodeURIComponent).join(",")}`);
@@ -269,7 +268,6 @@ async function collectBatch(tokens) {
     for (const r of Array.isArray(body?.submissions) ? body.submissions : []) {
       if (r?.token && isFinished(r)) done.set(r.token, r);
     }
-    if (done.size < tokens.length) await sleep(POLL_INTERVAL_MS);
   }
   return tokens.map((t) => done.get(t));
 }
