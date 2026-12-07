@@ -14,6 +14,12 @@ const testCaseSchema = new mongoose.Schema(
 );
 
 const CODING_LANGUAGES = ["javascript", "python", "java", "cpp"];
+// A MongoDB document holds at most 16 MB and a whole sequence is one document that is re-read on every cache miss,
+// so the test data is bounded: a clear error when saving beats a cryptic BSON-size failure (or a slow page) later.
+const MAX_TEST_DATA_PER_QUESTION = 3_000_000; // characters; also one Judge0 request body (see codeRunner MAX_BATCH_BYTES)
+const MAX_TEST_DATA_PER_SEQUENCE = 12_000_000;
+const testDataChars = (cases) => (cases ?? []).reduce((sum, t) => sum + (t.input?.length ?? 0) + (t.expected?.length ?? 0), 0);
+
 const codingSchema = new mongoose.Schema(
   {
     languages: { type: [{ type: String, enum: CODING_LANGUAGES }], default: CODING_LANGUAGES },
@@ -27,6 +33,7 @@ const codingSchema = new mongoose.Schema(
       validate: [
         { validator: (v) => v.length >= 1 && v.length <= 20, message: "A coding question needs 1 to 20 test cases" },
         { validator: (v) => v.some((t) => t.sample), message: "Mark at least one test case as a sample" },
+        { validator: (v) => testDataChars(v) <= MAX_TEST_DATA_PER_QUESTION, message: "A question's test inputs and outputs can total at most 3 MB" },
       ],
     },
   },
@@ -94,7 +101,14 @@ const questionSequenceSchema = new mongoose.Schema(
     // Background notes the Helper searches when answering hints. Paragraphs separated by a blank line.
     // Keep it neutral: it is given to the Helper, so don't put the answers in it.
     sourceMaterial: { type: String, maxlength: 20000 },
-    questions: { type: [questionSchema], default: [] },
+    questions: {
+      type: [questionSchema],
+      default: [],
+      validate: {
+        validator: (qs) => qs.reduce((sum, q) => sum + testDataChars(q.coding?.testCases), 0) <= MAX_TEST_DATA_PER_SEQUENCE,
+        message: "A sequence's test inputs and outputs can total at most 12 MB",
+      },
+    },
   },
   { timestamps: true }
 );

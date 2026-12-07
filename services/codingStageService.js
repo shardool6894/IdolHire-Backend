@@ -1,4 +1,4 @@
-const Attempt = require("../models/attempt");
+const CodeRun = require("../models/codeRun");
 const judgeLib = require("./codeJudge");
 const { isCodingQuestion, MAX_CODING_CHARS } = require("../config/interviewTypes");
 const { HttpError } = require("../middleware/errorHandler");
@@ -74,8 +74,7 @@ async function runSampleTests({ attemptId, stage, question, language, code }) {
     output: judgeLib.rationaleOf(result).slice(0, 2000),
     at: new Date(),
   };
-  Attempt.updateOne({ _id: attemptId }, { $push: { codeRuns: { $each: [run], $slice: -200 } } })
-    .exec()
+  CodeRun.create({ ...run, attempt: attemptId })
     .catch((err) => console.error("Could not record test run:", err.message));
 
   return judgeLib.publicResult(result);

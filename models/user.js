@@ -19,15 +19,16 @@ const educationSchema = new mongoose.Schema(
   { _id: false }
 );
 
-// The file itself lives in MongoDB (max 5 MB, well under the 16 MB document limit) so it works
-// on hosts with ephemeral disks. `data` is not returned unless asked for with .select("+resume.data").
+// The file itself lives in GridFS inside MongoDB (see services/resumeStore.js), so it works on hosts with
+// ephemeral disks without bloating the user document.
 const resumeSchema = new mongoose.Schema(
   {
     filename: { type: String, required: true },
     mimeType: { type: String, required: true },
     size: { type: Number, required: true },
     uploadedAt: { type: Date, required: true },
-    data: { type: Buffer, required: true, select: false },
+    fileId: { type: mongoose.Schema.Types.ObjectId }, // the file in GridFS (services/resumeStore.js)
+    data: { type: Buffer, select: false }, // legacy: bytes stored inline before GridFS; scripts/migrateResumesToGridFS.js moves them
   },
   { _id: false }
 );

@@ -28,6 +28,9 @@ services:
     restart: always
     depends_on: [db, redis]
 
+  # Each worker container runs 2 x CPU-cores jobs at once (set COUNT in judge0.conf to change that). More workers on the
+  # SAME cores only add contention: add capacity with more cores, e.g. `docker compose up -d --scale workers=3` on a
+  # bigger host, or the same file on further hosts pointed at the same db/redis.
   workers:
     image: mrkushalsm/judge0:latest
     cgroup: host

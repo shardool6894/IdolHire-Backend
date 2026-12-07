@@ -6,7 +6,8 @@
 //
 // Hidden test data (inputs and expected outputs) never leaves this module's callers: `publicResult` strips it.
 
-const { runBatch, STATUS } = require("./codeRunner");
+const { runBatch, STATUS, CodeRunnerError } = require("./codeRunner");
+const { LaneSemaphore, QueueTimeout } = require("./laneSemaphore");
 
 const MAX_TESTS = 20; // one Judge0 batch; keeps a final submit to a few seconds
 const COMPILED = new Set(["java", "cpp"]);
@@ -76,20 +77,26 @@ function limitsFor(coding, language) {
   };
 }
 
-// Small counting semaphore so a burst of final submits (a whole cohort finishing together) queues up here
-// instead of flooding the runner's queue.
 const PROBE_MIN_CASES = 6;
-const MAX_CONCURRENT = Number(process.env.JUDGE_CONCURRENCY) || 6;
-let active = 0;
-const waiting = [];
-async function withSlot(fn) {
-  if (active >= MAX_CONCURRENT) await new Promise((resolve) => waiting.push(resolve));
-  active++;
+
+// Judge0 runs in flight from this API instance, counted in test-case runs (a 20-case suite is 20 jobs, not 1).
+// Candidates pressing Run ("samples") are served before grading of finished tests, and give up with a quick
+// "busy" instead of waiting behind a long queue. Size it from the runner's total workers divided by API instances.
+const MAX_JOBS = Number(process.env.JUDGE_MAX_JOBS) || 24;
+const INTERACTIVE_MAX_WAIT_MS = Number(process.env.JUDGE_INTERACTIVE_MAX_WAIT_MS) || 15_000;
+const slots = new LaneSemaphore(MAX_JOBS);
+async function withSlot(units, priority, fn) {
+  let release;
+  try {
+    release = await slots.acquire(units, { priority, maxWaitMs: priority === "high" ? INTERACTIVE_MAX_WAIT_MS : 0 });
+  } catch (err) {
+    if (err instanceof QueueTimeout) throw new CodeRunnerError("The code runner is busy. Try again in a few seconds.", 503);
+    throw err;
+  }
   try {
     return await fn();
   } finally {
-    active--;
-    waiting.shift()?.();
+    release();
   }
 }
 
@@ -104,7 +111,7 @@ async function judge({ language, code, coding, scope = "all" }) {
   const limits = limitsFor(coding, language);
   const mode = coding.compare || "lines";
 
-  return withSlot(async () => {
+  return withSlot(selected.length, scope === "samples" ? "high" : "low", async () => {
     let raw = [];
     if (selected.length) {
       if (COMPILED.has(language) && selected.length >= PROBE_MIN_CASES) {
@@ -204,4 +211,7 @@ function storedResult(stage, result) {
   };
 }
 
-module.exports = { judge, scoreOf, rationaleOf, publicResult, storedResult, outputsMatch, parseFenced, toFenced, VERDICT_LABEL, MAX_TESTS };
+// One free-form run (the Run button): a single job in the high-priority lane.
+const runInteractive = (fn) => withSlot(1, "high", fn);
+
+module.exports = { runInteractive, judge, scoreOf, rationaleOf, publicResult, storedResult, outputsMatch, parseFenced, toFenced, VERDICT_LABEL, MAX_TESTS };

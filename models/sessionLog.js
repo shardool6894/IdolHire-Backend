@@ -5,7 +5,7 @@ const mongoose = require("mongoose");
 // seen when the next login replaces it; until then (still open) it stays empty.
 const sessionLogSchema = new mongoose.Schema(
   {
-    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
+    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true }, // indexed by { user, loggedInAt } below
     sid: { type: String, required: true, index: true },
     loggedInAt: { type: Date, required: true },
     loggedOutAt: { type: Date },

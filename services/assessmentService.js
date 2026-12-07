@@ -57,7 +57,19 @@ function parseSchedule(body, current = {}) {
 
 const MAX_SEQUENCES = 100;
 
-async function listSequencesForType(typeOfInterview) {
+// The sequence list is the same for every recruiter and only changes when sequences are seeded, so keep it a minute.
+const SEQUENCE_CACHE_MS = 60_000;
+const sequenceCache = new Map(); // typeOfInterview -> { at, promise }
+function listSequencesForType(typeOfInterview) {
+  const hit = sequenceCache.get(typeOfInterview);
+  if (hit && Date.now() - hit.at < SEQUENCE_CACHE_MS) return hit.promise;
+  const entry = { at: Date.now(), promise: loadSequencesForType(typeOfInterview) };
+  sequenceCache.set(typeOfInterview, entry);
+  entry.promise.catch(() => sequenceCache.get(typeOfInterview) === entry && sequenceCache.delete(typeOfInterview)); // never keep a failure
+  return entry.promise;
+}
+
+async function loadSequencesForType(typeOfInterview) {
   if (!isInterviewType(typeOfInterview) && typeOfInterview !== "Aptitude") {
     throw new HttpError(400, "Pick an interview type");
   }

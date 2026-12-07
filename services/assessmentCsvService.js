@@ -1,5 +1,6 @@
 const Attempt = require("../models/attempt");
 const User = require("../models/user");
+const CodeRun = require("../models/codeRun");
 const { maxScoreFor, usesAiSplit } = require("../config/interviewTypes");
 const { totalScore, attemptStatus, splitBreakdown } = require("./assessmentAnalyticsService");
 
@@ -40,7 +41,7 @@ const PAGE = 500;
 
 // Attempts of an assessment in pages of PAGE (oldest first), each with its candidate document (null if deleted).
 // Memory stays bounded by one page, whatever the assessment size.
-async function eachAttemptPage(assessmentId, { select, userFields }, handle) {
+async function eachAttemptPage(assessmentId, { select, userFields, withRuns = false }, handle) {
   let last = null;
   let seen = 0;
   while (seen < MAX_EXPORT_ATTEMPTS) {
@@ -54,7 +55,21 @@ async function eachAttemptPage(assessmentId, { select, userFields }, handle) {
     seen += page.length;
     const users = await User.find({ _id: { $in: page.map((a) => a.candidate) } }).select(userFields).lean();
     const byId = new Map(users.map((u) => [String(u._id), u]));
-    await handle(page.map((a) => ({ ...a, candidate: byId.get(String(a.candidate)) ?? null })));
+    // Runs now live in their own collection; runs saved inside older attempts (a.codeRuns) are kept in front.
+    const runsBy = new Map();
+    if (withRuns) {
+      for (const r of await CodeRun.find({ attempt: { $in: page.map((a) => a._id) } }).sort({ at: 1 }).lean()) {
+        const key = String(r.attempt);
+        runsBy.set(key, [...(runsBy.get(key) ?? []), r]);
+      }
+    }
+    await handle(
+      page.map((a) => ({
+        ...a,
+        ...(withRuns && { codeRuns: [...(a.codeRuns ?? []), ...(runsBy.get(String(a._id)) ?? [])] }),
+        candidate: byId.get(String(a.candidate)) ?? null,
+      }))
+    );
     if (page.length < PAGE) return;
   }
 }
@@ -104,10 +119,10 @@ async function sendResultsCsv(res, assessment) {
   );
 }
 
-async function sendAttemptExportCsv(res, assessment, { buildRows, suffix, header, mapRow }) {
+async function sendAttemptExportCsv(res, assessment, { buildRows, suffix, header, mapRow, withRuns = false }) {
   const questions = assessment.effectiveQuestions();
   await streamCsv(res, `${suffix}-${assessment.token ?? assessment._id}`, header, (write) =>
-    eachAttemptPage(assessment._id, { select: "", userFields: "name" }, (page) =>
+    eachAttemptPage(assessment._id, { select: "", userFields: "name", withRuns }, (page) =>
       write(page.flatMap((a) => buildRows(a, questions).map((r) => mapRow(a, r))))
     )
   );

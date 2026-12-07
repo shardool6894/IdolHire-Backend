@@ -13,6 +13,7 @@ const { rankByName } = require("../services/nameMatch");
 const { cleanMessage } = require("../services/messageInput");
 const { OBJECT_ID_RE, displayName, publicMessage, loadThread, listConversations: conversationsFor } = require("../services/messaging");
 const { sendResume, apiUrl } = require("../services/resume");
+const { loadResume } = require("../services/resumeStore");
 
 const MAX_QUERY = 100;
 const MAX_POOL = 5000; // candidate names scanned per search
@@ -96,9 +97,9 @@ exports.downloadResume = async (req, res) => {
   const user = await findCandidate(req);
   if (!user) throw new HttpError(404, "Resume not found");
 
-  const withResume = await User.findById(user._id).select("+profile.resume.data");
-  if (!withResume?.profile?.resume?.data) throw new HttpError(404, "Resume not found");
-  sendResume(res, withResume.profile.resume);
+  const resume = await loadResume(user._id);
+  if (!resume) throw new HttpError(404, "Resume not found");
+  sendResume(res, resume);
 };
 
 // GET /api/talent/:candidateId/messages   ->  { messages: [...] }  (oldest first; marks the candidate's replies read)

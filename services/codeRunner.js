@@ -183,9 +183,29 @@ async function submit(payload) {
     const poll = await call(`/submissions/${encodeURIComponent(created.token)}?base64_encoded=true`);
     if (!poll.ok) await fail(poll, "/submissions/:token");
     const latest = await poll.json().catch(() => ({}));
-    if (isFinished(latest)) return latest;
+    if (isFinished(latest)) {
+      forget([created.token]);
+      return latest;
+    }
   }
   throw new CodeRunnerError("The code runner took too long to respond.");
+}
+
+// Judge0 keeps every submission (source, input, output) in its Postgres for ever unless told otherwise. Once a result
+// has been read nobody needs it again, so delete it. Best effort and fire-and-forget: it needs ENABLE_SUBMISSION_DELETE=true
+// on the runner, and when that is off (400) we stop asking. Leftovers: see deploy/judge0/README.md for a purge query.
+let deleteSupported = true;
+function forget(tokens) {
+  if (!deleteSupported) return;
+  for (const token of tokens) {
+    if (!token) continue;
+    call(`/submissions/${encodeURIComponent(token)}?fields=token`, { method: "DELETE" })
+      .then(async (res) => {
+        if (res.status === 400) deleteSupported = false;
+        else await res.arrayBuffer().catch(() => {});
+      })
+      .catch(() => {});
+  }
 }
 
 // Same text the candidate would see in a terminal, plus a line for limits or crashes that print nothing.
@@ -269,6 +289,7 @@ async function collectBatch(tokens) {
       if (r?.token && isFinished(r)) done.set(r.token, r);
     }
   }
+  forget(tokens);
   return tokens.map((t) => done.get(t));
 }
 

@@ -4,6 +4,7 @@ const ProctorEvent = require("../models/proctorEvent");
 const ai = require("./aiService");
 const { evaluateCodingStage } = require("./codingStageService");
 const { isCodingQuestion, isMultipleChoice } = require("../config/interviewTypes");
+const gradingQueue = require("./gradingQueue");
 
 function gradeMultipleChoice(question, answer) {
   const picked = Number(answer);
@@ -66,11 +67,34 @@ async function gradeWithRetry(attempt, questions, stage) {
   }
 }
 
+// Queue worker entry: grade one stage by id (no document in hand after a restart). Safe to run twice.
+async function gradeStageById(attemptId, stage) {
+  const attempt = await Attempt.findById(attemptId).select("-codeRuns");
+  if (!attempt || attempt.answers.length <= stage || attempt.evaluations.some((e) => e.stage === stage)) return;
+  const assessment = await getAssessmentById(attempt.assessment);
+  if (!assessment) return;
+  await gradeStage(attempt, assessment.effectiveQuestions(), stage);
+}
+
+// Coding stages go through the durable queue when Redis is configured (global cap, retries, survives restarts).
+// A queue that is down must not stop grading, so those fall back to grading in this process.
+function runGrading(attempt, questions, stage) {
+  const queued = gradingQueue.enabled() && isCodingQuestion(questions[stage]) && !attempt.skippedStages?.includes(stage);
+  if (!queued) return gradeWithRetry(attempt, questions, stage);
+  return gradingQueue.enqueue(attempt._id, stage).catch((err) => {
+    if (err instanceof gradingQueue.QueueUnavailable) {
+      console.error(`Grading queue unavailable (${err.message}); grading stage ${stage} in this process`);
+      return gradeWithRetry(attempt, questions, stage);
+    }
+    throw err;
+  });
+}
+
 // Fire and forget: never rejects.
 function gradeInBackground(attempt, questions, stage) {
   const key = `${attempt._id}:${stage}`;
   if (inFlight.has(key)) return inFlight.get(key);
-  const p = gradeWithRetry(attempt, questions, stage)
+  const p = runGrading(attempt, questions, stage)
     .catch((err) => console.error(`Grading stage ${stage} failed: ${err.message}`))
     .finally(() => inFlight.delete(key));
   inFlight.set(key, p);
@@ -90,8 +114,15 @@ async function gradeAndSummarize(attemptId) {
   for (let stage = 0; stage < attempt.answers.length; stage++) {
     if (attempt.evaluations.some((e) => e.stage === stage)) continue;
     try {
-      const added = await gradeStage(attempt, questions, stage);
-      if (added) attempt.evaluations.push(added);
+      if (gradingQueue.enabled() && isCodingQuestion(questions[stage])) {
+        // Same queue (and same job id) as the background grading: a restart must not run the suite twice.
+        await runGrading(attempt, questions, stage);
+        const fresh = await Attempt.findById(attemptId).select("evaluations").lean();
+        attempt.evaluations = fresh?.evaluations ?? attempt.evaluations;
+      } else {
+        const added = await gradeStage(attempt, questions, stage);
+        if (added) attempt.evaluations.push(added);
+      }
     } catch (err) {
       console.error(`Grading stage ${stage} failed at submit: ${err.message}`);
       break;
@@ -144,6 +175,7 @@ async function gradeAndSummarize(attemptId) {
 
 module.exports = {
   gradeStage,
+  gradeStageById,
   gradeInBackground,
   gradeAndSummarize,
 };

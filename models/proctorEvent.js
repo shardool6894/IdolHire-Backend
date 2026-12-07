@@ -10,7 +10,7 @@ const TYPES = [
 const proctorEventSchema = new mongoose.Schema(
   {
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true, index: true },
-    attempt: { type: mongoose.Schema.Types.ObjectId, ref: "Attempt", index: true },
+    attempt: { type: mongoose.Schema.Types.ObjectId, ref: "Attempt" }, // indexed by { attempt, type } below
     type: { type: String, enum: TYPES, required: true },
     at: { type: Date, default: Date.now }, // when it happened (client-reported times are clamped server-side)
     details: { type: String, maxlength: 300 },

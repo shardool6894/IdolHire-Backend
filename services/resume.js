@@ -44,7 +44,7 @@ function validateResumeUpload(file) {
     filename: safeFilename(file.originalname, ext),
     mimeType: MIME[ext],
     size: file.size,
-    data: file.buffer,
+    data: file.buffer, // the caller stores these bytes (services/resumeStore.js); only the metadata goes on the user
   };
 }
 

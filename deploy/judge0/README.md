@@ -47,3 +47,15 @@ A final submit is up to 20 runs. Java and C++ compile once per run, so submit ti
 (runs x compile time) / workers. Raise `COUNT` (workers) on a bigger machine, and keep `MAX_QUEUE_SIZE` well above
 the number of candidates likely to finish together. If the runner is down or busy at submit time, the answer is
 still saved and graded again at the final submit (existing retry behaviour).
+
+## Keeping the database small
+Judge0 stores every submission (source code, input, output) in its Postgres. The API deletes each one right after reading
+its result (`ENABLE_SUBMISSION_DELETE=true` in `judge0.conf`; restart Judge0 after changing it). Anything that slipped
+through (an API crash mid-run, or rows from before this was on) can be purged with:
+
+```sh
+docker compose exec db psql -U judge0 judge0 -c "DELETE FROM submissions WHERE created_at < now() - interval '1 day'"
+docker compose exec db psql -U judge0 judge0 -c "VACUUM (ANALYZE) submissions"
+```
+
+Run it from cron if the table keeps growing.

@@ -13,6 +13,8 @@ const { requireObjectBody } = require("./middleware/validate");
 const { originGuard } = require("./middleware/csrf");
 const { startGradingSweeper } = require("./services/gradingSweeper");
 const { startCacheBus } = require("./services/cacheBus");
+const { gradeStageById } = require("./services/gradingService");
+const { startCodingWorker, closeGradingQueue } = require("./services/gradingQueue");
 const { warnIfUnshared } = require("./services/redis");
 const { allowedOrigins: getAllowedOrigins, trustProxyHops } = require("./config/security");
 
@@ -115,12 +117,16 @@ async function start() {
     // Connection pool per API process (mongoose default 100 max). Keep processes x MONGO_MAX_POOL_SIZE under the
     // database tier's connection limit (Atlas M0 allows 500, M10 1500).
     await mongoose.connect(process.env.MONGODB_URI, {
+      // MONGO_AUTO_INDEX=false: don't build indexes at boot (a big collection stalls the first instance). Then run
+      // `npm run sync-indexes` as a deploy step.
+      ...(process.env.MONGO_AUTO_INDEX === "false" && { autoIndex: false }),
       ...(process.env.MONGO_MAX_POOL_SIZE && { maxPoolSize: Number(process.env.MONGO_MAX_POOL_SIZE) }),
       ...(process.env.MONGO_MIN_POOL_SIZE && { minPoolSize: Number(process.env.MONGO_MIN_POOL_SIZE) }),
     });
     console.log("MongoDB connected");
     server = app.listen(PORT, () => console.log(`API running on http://localhost:${PORT}`));
     startGradingSweeper();
+    startCodingWorker(gradeStageById).catch((err) => console.error(`Grading queue did not start: ${err.message}`));
     startCacheBus();
     warnIfUnshared();
   } catch (err) {
@@ -147,6 +153,7 @@ async function shutdown(signal, exitCode = 0) {
         server.closeIdleConnections?.();
       });
     }
+    await closeGradingQueue();
     await mongoose.connection.close();
   } catch (err) {
     console.error("Error during shutdown:", err);

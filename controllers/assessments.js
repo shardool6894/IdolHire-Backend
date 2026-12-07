@@ -5,6 +5,7 @@ const { invalidateAssessment } = require("../services/assessmentCache");
 const { onInvalidate } = require("../services/cacheBus");
 const User = require("../models/user");
 const { sendResume, apiUrl } = require("../services/resume");
+const { loadResume } = require("../services/resumeStore");
 const { aiInteractionRows, codingRows } = require("../services/exports");
 const { usesAiSplit } = require("../config/interviewTypes");
 const assessmentService = require("../services/assessmentService");
@@ -67,6 +68,7 @@ async function findOwned(req) {
 
 exports.listQuestionSequences = async (req, res, next) => {
   const sequences = await assessmentService.listSequencesForType(req.query.typeOfInterview);
+  res.set("Cache-Control", "private, max-age=30");
   res.json({ sequences });
 };
 
@@ -125,6 +127,7 @@ exports.downloadAiInteractionsCsv = exportHandler({
 
 exports.downloadCodingCsv = exportHandler({
   buildRows: codingRows,
+  withRuns: true,
   suffix: "coding",
   header: ["Candidate ID", "Question ID", "Question #", "Final code", "Language", "Test results", "Last run output", "Runs", "Execution time (ms)"],
   mapRow: (a, r) => [a.candidate?._id ?? "", r.questionId, r.question, r.code, r.language, r.testResults, r.output, r.runs, r.executionMs],
@@ -154,10 +157,10 @@ exports.getCandidateResume = async (req, res, next) => {
   const attempt = await Attempt.findOne({ _id: req.params.attemptId, assessment: assessment._id }).select("candidate");
   if (!attempt) throw new HttpError(404, "Resume not found");
 
-  const candidate = await User.findById(attempt.candidate).select("+profile.resume.data");
-  if (!candidate?.profile?.resume?.data) throw new HttpError(404, "Resume not found");
+  const resume = await loadResume(attempt.candidate);
+  if (!resume) throw new HttpError(404, "Resume not found");
 
-  sendResume(res, candidate.profile.resume);
+  sendResume(res, resume);
 };
 
 // ---------- live dashboard & comparisons ----------

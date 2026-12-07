@@ -1,5 +1,6 @@
 const User = require("../models/user");
 const { validateResumeUpload, sendResume, apiUrl } = require("../services/resume");
+const { storeResume, deleteResumeFile, loadResume } = require("../services/resumeStore");
 const { HttpError } = require("../middleware/errorHandler");
 
 const LIMITS = { name: 100, headline: 120, location: 100, about: 600, skill: 40, skills: 20, roles: 20, schools: 10 };
@@ -124,12 +125,24 @@ exports.updateProfile = async (req, res) => {
 
 // POST /api/candidates/me/resume   multipart/form-data, field "resume"
 exports.uploadResume = async (req, res) => {
-  const checked = validateResumeUpload(req.file);
+  const { data, ...checked } = validateResumeUpload(req.file);
 
   const uploadedAt = new Date();
-  const resume = { ...checked, uploadedAt };
+  const fileId = await storeResume(data, { filename: checked.filename, userId: req.user._id });
+  const resume = { ...checked, uploadedAt, fileId };
 
-  await User.updateOne({ _id: req.user._id }, { $set: { "profile.resume": resume, "profile.updatedAt": uploadedAt } });
+  let previous;
+  try {
+    previous = await User.findOneAndUpdate(
+      { _id: req.user._id },
+      { $set: { "profile.resume": resume, "profile.updatedAt": uploadedAt } },
+      { returnDocument: "before", projection: "profile.resume.fileId" }
+    ).lean();
+  } catch (err) {
+    await deleteResumeFile(fileId); // don't leave an unreferenced file behind
+    throw err;
+  }
+  await deleteResumeFile(previous?.profile?.resume?.fileId); // the file this upload replaced
 
   res.status(201).json({
     resume: { name: resume.filename, url: ownResumeUrl(req), size: resume.size, uploadedAt },
@@ -138,14 +151,19 @@ exports.uploadResume = async (req, res) => {
 
 // GET /api/candidates/me/resume
 exports.downloadResume = async (req, res) => {
-  const user = await User.findById(req.user._id).select("+profile.resume.data");
-  if (!user?.profile?.resume?.data) throw new HttpError(404, "No resume uploaded");
-  sendResume(res, user.profile.resume);
+  const resume = await loadResume(req.user._id);
+  if (!resume) throw new HttpError(404, "No resume uploaded");
+  sendResume(res, resume);
 };
 
 // DELETE /api/candidates/me/resume
 exports.deleteResume = async (req, res) => {
-  await User.updateOne({ _id: req.user._id }, { $unset: { "profile.resume": 1 }, $set: { "profile.updatedAt": new Date() } });
+  const previous = await User.findOneAndUpdate(
+    { _id: req.user._id },
+    { $unset: { "profile.resume": 1 }, $set: { "profile.updatedAt": new Date() } },
+    { returnDocument: "before", projection: "profile.resume.fileId" }
+  ).lean();
+  await deleteResumeFile(previous?.profile?.resume?.fileId);
   res.json({ message: "Resume removed" });
 };
 
