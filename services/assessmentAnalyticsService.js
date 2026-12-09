@@ -314,6 +314,7 @@ async function getAttemptDetail(assessment, attemptId, resumeUrl) {
         section: usesAiSplit(assessment.typeOfInterview) ? sectionOf(questions, i) : null,
         aiUsed: attempt.aiUsedStages.includes(i),
         custom: q.custom === true,
+        followUpOf: Number.isInteger(q.followUpOf) ? q.followUpOf + 1 : null, // main question number this follow-up belongs to
         prompt: q.prompt,
         guidance: q.guidance ?? null,
         axis: q.axis ?? null,

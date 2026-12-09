@@ -16,7 +16,7 @@ const fake = (p, exports) => {
 };
 const noop = async (req, res) => res.json({ handler: true, id: req.params.id });
 fake("controllers/assessments.js", Object.fromEntries(
-  ["createAssessment", "listAssessments", "updateAssessmentStatus", "getResults", "getDashboard", "getComparison", "downloadAiInteractionsCsv", "downloadCodingCsv", "listStudents", "downloadResultsCsv", "getAttemptDetail", "getCandidateResume"].map((n) => [n, noop])
+  ["createAssessment", "draftFollowUps", "listAssessments", "updateAssessmentStatus", "getResults", "getDashboard", "getComparison", "downloadAiInteractionsCsv", "downloadCodingCsv", "listStudents", "downloadResultsCsv", "getAttemptDetail", "getCandidateResume"].map((n) => [n, noop])
 ));
 fake("middleware/auth.js", { requireAuth: (req, res, next) => next(), requireAuthFast: (req, res, next) => next(), requireRole: () => (req, res, next) => next() });
 

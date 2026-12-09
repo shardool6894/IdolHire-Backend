@@ -4,7 +4,7 @@ const { HttpError } = require("../middleware/errorHandler");
 // Every error thrown here has a user-safe `message` and an HTTP `status` for the controller to relay.
 
 // Grading runs in the background (nobody waits on it) and queues behind the Helper when the model is busy, so give it room.
-const TIMEOUT_MS = { helper: 30_000, evaluate: 300_000, finalize: 300_000 };
+const TIMEOUT_MS = { helper: 30_000, evaluate: 300_000, finalize: 300_000, followups: 90_000 };
 
 class AiServiceError extends HttpError {
   constructor(message, status = 502) {
@@ -109,4 +109,21 @@ async function finalizeSession({ stages, helperMessages }) {
   };
 }
 
-module.exports = { AiServiceError, askHelper, evaluateAnswer, finalizeSession };
+// Drafts `count` (1-4) follow-up questions for one main question, for the examiner to approve. Uses the same model
+// as grading. `main` is { prompt, guidance, axis }; `existing` = follow-ups already approved (don't repeat),
+// `rejected` = ones the examiner turned down, `note` = an optional steer from the examiner.
+async function generateFollowUps({ main, count, existing = [], rejected = [], note }) {
+  const data = await post(
+    "/followups",
+    { main: { prompt: main.prompt, guidance: main.guidance || null, axis: main.axis || null }, count, existing, rejected, note: note || null },
+    "followups"
+  );
+  const items = Array.isArray(data.followups) ? data.followups : [];
+  const clean = items
+    .filter((f) => f && typeof f.prompt === "string" && f.prompt.trim())
+    .map((f) => ({ prompt: f.prompt.trim(), guidance: typeof f.guidance === "string" ? f.guidance.trim() : "" }));
+  if (clean.length < count) throw new AiServiceError("The AI didn't return enough follow-up questions");
+  return clean.slice(0, count);
+}
+
+module.exports = { AiServiceError, askHelper, evaluateAnswer, finalizeSession, generateFollowUps };

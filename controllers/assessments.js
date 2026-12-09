@@ -77,6 +77,10 @@ exports.createAssessment = async (req, res, next) => {
   res.status(201).json({ assessment });
 };
 
+exports.draftFollowUps = async (req, res) => {
+  res.json(await assessmentService.draftFollowUps(req.body ?? {}));
+};
+
 exports.listAssessments = async (req, res, next) => {
   const { limit, skip } = parsePaging(req.query, { defaultLimit: 200, maxLimit: 500 });
   const assessments = await Assessment.find({ recruiter: req.user._id })

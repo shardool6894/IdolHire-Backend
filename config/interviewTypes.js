@@ -75,6 +75,66 @@ function buildSlots(seqQuestions, total, overrides = []) {
   return slots;
 }
 
+// ---- Examiner-approved follow-up questions ----
+// The examiner picks 0-4 follow-ups for each main written question, and every question can have a different number. The AI drafts them, the examiner approves each one,
+// and they are stored on the assessment. A candidate then gets every main question followed by its follow-ups:
+// 5 main questions with 4 follow-ups each = 25 questions; with 1, 4, 0, 2 and 3 it is 15. A follow-up inherits its main question's aiAllowed, so
+// the "no AI first, then AI" order never breaks. Coding and multiple-choice questions get none.
+const MAX_FOLLOW_UPS = 4;
+const MAX_TOTAL_QUESTIONS = 100; // main + follow-ups, a guard on grading load and test length
+const canHaveFollowUps = (slot) => typeof slot?.prompt === "string" && slot.prompt.trim() !== "" && !isCodingQuestion(slot) && !isMultipleChoice(slot);
+
+// `counts` is how many follow-ups the examiner wants after each main question: [n0, n1, ...], each 0-4 (missing = 0),
+// and each question can differ. `input` is the flat list [{ index, prompt, guidance }] the examiner approved (order
+// within a question is kept); question i must carry exactly counts[i] of them. Returns { value, counts } or { error }.
+function validateFollowUps(input, counts, slots) {
+  if (counts !== undefined && counts !== null && !Array.isArray(counts)) return { error: "followUpCounts must be a list" };
+  if ((counts?.length ?? 0) > slots.length) return { error: "followUpCounts has more entries than there are questions" };
+  const perSlot = slots.map((_, i) => counts?.[i] ?? 0);
+  for (let i = 0; i < perSlot.length; i++) {
+    const n = perSlot[i];
+    if (!Number.isInteger(n) || n < 0 || n > MAX_FOLLOW_UPS) return { error: `Follow-ups for question ${i + 1} must be a whole number from 1 to ${MAX_FOLLOW_UPS} (or 0 for none)` };
+    if (n > 0 && !canHaveFollowUps(slots[i])) return { error: `Question ${i + 1} can't have follow-ups (coding and multiple-choice questions don't)` };
+  }
+  const list = input ?? [];
+  if (!Array.isArray(list)) return { error: "followUps must be a list" };
+
+  const byIndex = new Map();
+  for (const item of list) {
+    const i = item?.index;
+    if (!Number.isInteger(i) || i < 0 || i >= slots.length) return { error: "A follow-up points at a question that does not exist" };
+    const prompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+    if (!prompt) return { error: `A follow-up to question ${i + 1} has no text` };
+    if (prompt.length > 2000) return { error: `A follow-up to question ${i + 1} is too long (max 2000 characters)` };
+    const guidance = typeof item.guidance === "string" && item.guidance.trim() ? item.guidance.trim() : undefined;
+    if (guidance && guidance.length > 2000) return { error: `Guidance for a follow-up to question ${i + 1} is too long (max 2000 characters)` };
+    byIndex.set(i, [...(byIndex.get(i) ?? []), { index: i, prompt, guidance }]);
+  }
+  const value = [];
+  for (let i = 0; i < slots.length; i++) {
+    const got = byIndex.get(i) ?? [];
+    if (got.length !== perSlot[i]) {
+      return { error: `Question ${i + 1} needs exactly ${perSlot[i]} approved follow-up${perSlot[i] === 1 ? "" : "s"} (it has ${got.length})` };
+    }
+    value.push(...got);
+  }
+  if (slots.length + value.length > MAX_TOTAL_QUESTIONS) {
+    return { error: `That makes ${slots.length + value.length} questions; the most a test can have is ${MAX_TOTAL_QUESTIONS}. Use fewer questions or fewer follow-ups.` };
+  }
+  return { value, counts: perSlot.some((n) => n > 0) ? perSlot : [] };
+}
+
+// Main slots with each one's follow-ups placed straight after it.
+function expandWithFollowUps(slots, followUps = []) {
+  if (!followUps.length) return slots;
+  const by = new Map();
+  for (const f of followUps) by.set(f.index, [...(by.get(f.index) ?? []), f]);
+  return slots.flatMap((slot, i) => [
+    slot,
+    ...(by.get(i) ?? []).map((f) => ({ aiAllowed: slot.aiAllowed, prompt: f.prompt, guidance: f.guidance, axis: slot.axis, followUp: true, followUpOf: i })),
+  ]);
+}
+
 // Error string when a built question list can't be run, else null.
 function validateSlots(questions) {
   if (!Array.isArray(questions) || questions.length < 1) return "Has no questions";
@@ -125,5 +185,5 @@ const sectionFor = (index, noAi = AI_SPLIT.noAi) => (index < noAi ? "no-ai" : "a
 
 module.exports = {
   INTERVIEW_TYPES, CREATABLE_TYPES, isCodingQuestion, MAX_CODING_CHARS, APTITUDE_DOMAIN, MAX_APTITUDE_QUESTIONS, isMultipleChoice, maxScoreFor, sectionOf, isInterviewType, domainFor, sequenceMatchesType, isAptitude, maxScorePerStage,
-  AI_SPLIT, MAX_QUESTIONS, splitFor, noAiCount, buildSlots, validateSlots, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
+  AI_SPLIT, MAX_QUESTIONS, MAX_FOLLOW_UPS, MAX_TOTAL_QUESTIONS, canHaveFollowUps, validateFollowUps, expandWithFollowUps, splitFor, noAiCount, buildSlots, validateSlots, usesAiSplit, isAiAllowed, validateAiSplit, sectionFor, validateQuestionOverrides,
 };

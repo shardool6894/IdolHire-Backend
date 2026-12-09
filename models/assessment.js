@@ -1,5 +1,5 @@
 const mongoose = require("mongoose");
-const { usesAiSplit, AI_SPLIT, MAX_QUESTIONS, splitFor, buildSlots } = require("../config/interviewTypes");
+const { usesAiSplit, AI_SPLIT, MAX_QUESTIONS, MAX_FOLLOW_UPS, splitFor, buildSlots, expandWithFollowUps } = require("../config/interviewTypes");
 
 // A recruiter-written question that replaces one seeded slot (0-9) of this assessment only.
 const overrideSchema = new mongoose.Schema(
@@ -8,6 +8,16 @@ const overrideSchema = new mongoose.Schema(
     prompt: { type: String, required: true, trim: true, maxlength: 2000 },
     guidance: { type: String, trim: true, maxlength: 2000 }, // recruiter-only, like seeded guidance
     axis: { type: String, trim: true, maxlength: 60 },
+  },
+  { _id: false }
+);
+
+// A follow-up the examiner approved, asked straight after main question `index` (0-based main slot).
+const followUpSchema = new mongoose.Schema(
+  {
+    index: { type: Number, required: true, min: 0, max: MAX_QUESTIONS - 1 },
+    prompt: { type: String, required: true, trim: true, maxlength: 2000 },
+    guidance: { type: String, trim: true, maxlength: 2000 }, // recruiter-only
   },
   { _id: false }
 );
@@ -41,6 +51,10 @@ const assessmentSchema = new mongoose.Schema(
     // How many questions are asked. Unset on assessments created before this existed (they ask the whole sequence).
     questionCount: { type: Number, min: 1, max: MAX_QUESTIONS },
     questionOverrides: { type: [overrideSchema], default: [] },
+    // How many approved follow-ups each main question has (0-4, can differ per question): [n for Q1, n for Q2, ...].
+    // Empty = no follow-ups.
+    followUpCounts: { type: [{ type: Number, min: 0, max: MAX_FOLLOW_UPS }], default: [] },
+    followUps: { type: [followUpSchema], default: [] },
     aptitudeQuestions: { type: [aptitudeQuestionSchema], default: [] },
   },
   { timestamps: true }
@@ -62,7 +76,23 @@ assessmentSchema.methods.effectiveQuestions = function () {
   const base = (this.questionSequence?.questions ?? []).map((q) => (typeof q.toObject === "function" ? q.toObject() : { ...q }));
   if (!usesAiSplit(this.typeOfInterview)) return base.slice(0, this.questionCount ?? base.length);
   const aptitude = (this.aptitudeQuestions ?? []).map((q) => ({ ...(typeof q.toObject === "function" ? q.toObject() : q), aptitude: true, aiAllowed: false }));
-  return [...aptitude, ...buildSlots(base, this.questionCount ?? base.length, this.questionOverrides ?? [])];
+  const main = buildSlots(base, this.questionCount ?? base.length, this.questionOverrides ?? []);
+  return [...aptitude, ...expandWithFollowUps(main, (this.followUps ?? []).map((f) => (typeof f.toObject === "function" ? f.toObject() : f)))];
+};
+
+assessmentSchema.methods.formatWithFollowUps = function () {
+  const main = this.questionCount ?? AI_SPLIT.total;
+  const split = splitFor(main);
+  const followUps = this.followUps ?? [];
+  const noAiFollowUps = followUps.filter((f) => f.index < split.noAi).length;
+  return {
+    aptitude: this.aptitudeQuestions?.length ?? 0,
+    noAi: split.noAi + noAiFollowUps,
+    ai: split.ai + followUps.length - noAiFollowUps,
+    total: main + followUps.length,
+    mainQuestions: main,
+    followUps: followUps.length,
+  };
 };
 
 // Only these fields ever leave the server.
@@ -79,8 +109,9 @@ assessmentSchema.methods.toPublic = function () {
     questionCount: this.questionCount ?? (usesAiSplit(this.typeOfInterview) ? AI_SPLIT.total : null),
     aptitudeCount: this.aptitudeQuestions?.length ?? 0,
     customQuestionCount: this.questionOverrides?.length ?? 0,
-    // SDE / Non-SDE: the first half without AI, then the rest with AI.
-    format: usesAiSplit(this.typeOfInterview) ? { aptitude: this.aptitudeQuestions?.length ?? 0, ...splitFor(this.questionCount ?? AI_SPLIT.total) } : undefined,
+    // SDE / Non-SDE: the first half without AI, then the rest with AI. Follow-ups count in their main question's half.
+    format: usesAiSplit(this.typeOfInterview) ? this.formatWithFollowUps() : undefined,
+    followUpCounts: this.followUpCounts ?? [],
     createdAt: this.createdAt,
     // Only present when questionSequence was populated.
     questionSequence: this.questionSequence?.name
