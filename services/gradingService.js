@@ -25,16 +25,18 @@ async function evaluateStageOutcome(attempt, questions, stage) {
     return gradeMultipleChoice(question, attempt.answers[stage]);
   }
 
-  const previous = attempt.evaluations
-    .filter((e) => e.stage < stage)
-    .map((e) => ({
-      stage: e.stage,
-      axis: questions[e.stage]?.axis,
-      score: e.score,
-      rationale: e.rationale,
-    }));
+  return ai.evaluateAnswer({ question, answer: attempt.answers[stage], previous: previousSummaries(attempt.evaluations, questions, stage) });
+}
 
-  return ai.evaluateAnswer({ question, answer: attempt.answers[stage], previous });
+// Only the nearest few earlier scores go to the grader. Sending all of them made every prompt longer than the last,
+// so a 25-question test cost about 6x the tokens of a 5-question one for no better scoring.
+const MAX_PREVIOUS = Number(process.env.GRADING_PREVIOUS_STAGES) || 3;
+function previousSummaries(evaluations, questions, stage) {
+  return evaluations
+    .filter((e) => e.stage < stage)
+    .sort((a, b) => a.stage - b.stage)
+    .slice(-MAX_PREVIOUS)
+    .map((e) => ({ stage: e.stage, axis: questions[e.stage]?.axis, score: e.score, rationale: e.rationale }));
 }
 
 async function gradeStage(attempt, questions, stage) {
@@ -178,4 +180,5 @@ module.exports = {
   gradeStageById,
   gradeInBackground,
   gradeAndSummarize,
+  previousSummaries, // exported for tests
 };

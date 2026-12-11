@@ -96,6 +96,14 @@ app.get("/api/health", (req, res) => {
   res.json({ status: "ok", db: mongoose.connection.readyState === 1 ? "connected" : "disconnected" });
 });
 
+// Readiness for a load balancer: 503 while the database is down or this instance is shutting down, so traffic
+// moves to another instance. /api/health above stays a plain "process is up" check.
+app.get("/api/ready", (req, res) => {
+  const dbUp = mongoose.connection.readyState === 1;
+  const ready = dbUp && !shuttingDown;
+  res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "not_ready", db: dbUp, shuttingDown });
+});
+
 app.use("/api/auth", authRoutes);
 app.use("/api/question-sequences", questionSequenceRoutes);
 app.use("/api/assessments", assessmentRoutes);
