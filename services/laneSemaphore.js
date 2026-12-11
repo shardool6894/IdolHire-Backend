@@ -26,7 +26,7 @@ class LaneSemaphore {
         lane.splice(at, 1);
         waiter.resolve(null);
       }, maxWaitMs);
-      waiter.timer.unref?.();
+      // Not unref'd on purpose: this timer is what ends the wait, and it is cleared the moment the request is granted.
     }
     const granted = await ready;
     if (!granted) throw new QueueTimeout();
