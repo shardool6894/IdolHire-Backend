@@ -20,6 +20,11 @@
   "engines": {
     "node": ">=22"
   },
+  "overrides": {
+    "mongodb": {
+      "gcp-metadata": "^9.0.0"
+    }
+  },
   "dependencies": {
     "bcrypt": "^6.0.0",
     "bullmq": "^6.7.13",
