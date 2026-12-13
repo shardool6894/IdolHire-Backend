@@ -4,7 +4,7 @@ const { HttpError } = require("../middleware/errorHandler");
 // Every error thrown here has a user-safe `message` and an HTTP `status` for the controller to relay.
 
 // Grading runs in the background (nobody waits on it) and queues behind the Helper when the model is busy, so give it room.
-const TIMEOUT_MS = { helper: 30_000, evaluate: 300_000, finalize: 300_000, followups: 90_000 };
+const TIMEOUT_MS = { helper: 30_000, evaluate: 300_000, finalize: 300_000, nextq: Number(process.env.FOLLOWUP_TIMEOUT_MS) || 8_000 };
 
 class AiServiceError extends HttpError {
   constructor(message, status = 502) {
@@ -109,21 +109,31 @@ async function finalizeSession({ stages, helperMessages }) {
   };
 }
 
-// Drafts `count` (1-4) follow-up questions for one main question, for the examiner to approve. Uses the same model
-// as grading. `main` is { prompt, guidance, axis }; `existing` = follow-ups already approved (don't repeat),
-// `rejected` = ones the examiner turned down, `note` = an optional steer from the examiner.
-async function generateFollowUps({ main, count, existing = [], rejected = [], note }) {
+// The next follow-up for a main question, written from THIS candidate's latest answer. Uses the same model as grading.
+// `main` is { prompt, guidance, axis }; `followUps` is [{ prompt, answer }] already asked for it; `number` is which
+// follow-up this is and `total` how many the examiner chose. A candidate waits for this call, so it has a short timeout
+// and the caller falls back to a standard question when it fails.
+// Resolves to { prompt, guidance, difficulty: "easy"|"medium"|"hard", reason, basis }.
+async function nextQuestion({ main, mainAnswer, followUps, number, total }) {
   const data = await post(
-    "/followups",
-    { main: { prompt: main.prompt, guidance: main.guidance || null, axis: main.axis || null }, count, existing, rejected, note: note || null },
-    "followups"
+    "/next-question",
+    {
+      main: { prompt: main.prompt, guidance: main.guidance || null, axis: main.axis || null },
+      main_answer: mainAnswer || "",
+      followups: followUps.map((f) => ({ prompt: f.prompt, answer: f.answer || "" })),
+      number,
+      total,
+    },
+    "nextq"
   );
-  const items = Array.isArray(data.followups) ? data.followups : [];
-  const clean = items
-    .filter((f) => f && typeof f.prompt === "string" && f.prompt.trim())
-    .map((f) => ({ prompt: f.prompt.trim(), guidance: typeof f.guidance === "string" ? f.guidance.trim() : "" }));
-  if (clean.length < count) throw new AiServiceError("The AI didn't return enough follow-up questions");
-  return clean.slice(0, count);
+  if (typeof data.prompt !== "string" || !data.prompt.trim()) throw new AiServiceError("The AI didn't return a follow-up question");
+  return {
+    prompt: data.prompt.trim(),
+    guidance: typeof data.guidance === "string" ? data.guidance.trim() : "",
+    difficulty: ["easy", "medium", "hard"].includes(data.difficulty) ? data.difficulty : "medium",
+    reason: typeof data.reason === "string" ? data.reason.trim().slice(0, 500) : "",
+    basis: typeof data.assessment === "string" ? data.assessment.trim().slice(0, 800) : "",
+  };
 }
 
-module.exports = { AiServiceError, askHelper, evaluateAnswer, finalizeSession, generateFollowUps };
+module.exports = { AiServiceError, askHelper, evaluateAnswer, finalizeSession, nextQuestion };

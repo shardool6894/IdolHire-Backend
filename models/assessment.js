@@ -12,16 +12,6 @@ const overrideSchema = new mongoose.Schema(
   { _id: false }
 );
 
-// A follow-up the examiner approved, asked straight after main question `index` (0-based main slot).
-const followUpSchema = new mongoose.Schema(
-  {
-    index: { type: Number, required: true, min: 0, max: MAX_QUESTIONS - 1 },
-    prompt: { type: String, required: true, trim: true, maxlength: 2000 },
-    guidance: { type: String, trim: true, maxlength: 2000 }, // recruiter-only
-  },
-  { _id: false }
-);
-
 // Snapshot of the aptitude (multiple-choice) questions chosen at creation. They run first in every interview.
 const aptitudeQuestionSchema = new mongoose.Schema(
   {
@@ -51,10 +41,10 @@ const assessmentSchema = new mongoose.Schema(
     // How many questions are asked. Unset on assessments created before this existed (they ask the whole sequence).
     questionCount: { type: Number, min: 1, max: MAX_QUESTIONS },
     questionOverrides: { type: [overrideSchema], default: [] },
-    // How many approved follow-ups each main question has (0-4, can differ per question): [n for Q1, n for Q2, ...].
+    // How many AI follow-ups each main question gets (0-4, can differ per question): [n for Q1, n for Q2, ...].
+    // The examiner only chooses these numbers. The questions themselves are written live for each candidate.
     // Empty = no follow-ups.
     followUpCounts: { type: [{ type: Number, min: 0, max: MAX_FOLLOW_UPS }], default: [] },
-    followUps: { type: [followUpSchema], default: [] },
     aptitudeQuestions: { type: [aptitudeQuestionSchema], default: [] },
   },
   { timestamps: true }
@@ -77,21 +67,44 @@ assessmentSchema.methods.effectiveQuestions = function () {
   if (!usesAiSplit(this.typeOfInterview)) return base.slice(0, this.questionCount ?? base.length);
   const aptitude = (this.aptitudeQuestions ?? []).map((q) => ({ ...(typeof q.toObject === "function" ? q.toObject() : q), aptitude: true, aiAllowed: false }));
   const main = buildSlots(base, this.questionCount ?? base.length, this.questionOverrides ?? []);
-  return [...aptitude, ...expandWithFollowUps(main, (this.followUps ?? []).map((f) => (typeof f.toObject === "function" ? f.toObject() : f)))];
+  return [...aptitude, ...expandWithFollowUps(main, this.followUpCounts ?? [])];
+};
+
+// effectiveQuestions() for one candidate: each follow-up slot filled in with the question the AI wrote for THIS attempt
+// (attempt.followUps). A slot not written yet has no prompt. Use this wherever a candidate's questions are read.
+assessmentSchema.methods.questionsFor = function (attempt) {
+  const questions = this.effectiveQuestions();
+  const written = new Map((attempt?.followUps ?? []).map((f) => [f.stage, f]));
+  return questions.map((q, stage) => {
+    const f = q.followUp ? written.get(stage) : null;
+    if (!f) return q;
+    return {
+      ...q,
+      prompt: f.prompt,
+      guidance: f.guidance,
+      difficulty: f.difficulty,
+      reason: f.reason,
+      basis: f.basis,
+      fallback: f.fallback === true,
+      notAsked: f.notAsked === true,
+    };
+  });
 };
 
 assessmentSchema.methods.formatWithFollowUps = function () {
   const main = this.questionCount ?? AI_SPLIT.total;
   const split = splitFor(main);
-  const followUps = this.followUps ?? [];
-  const noAiFollowUps = followUps.filter((f) => f.index < split.noAi).length;
+  const counts = this.followUpCounts ?? [];
+  const sum = (list) => list.reduce((a, b) => a + (b ?? 0), 0);
+  const noAiFollowUps = sum(counts.slice(0, split.noAi));
+  const followUps = sum(counts);
   return {
     aptitude: this.aptitudeQuestions?.length ?? 0,
     noAi: split.noAi + noAiFollowUps,
-    ai: split.ai + followUps.length - noAiFollowUps,
-    total: main + followUps.length,
+    ai: split.ai + followUps - noAiFollowUps,
+    total: main + followUps,
     mainQuestions: main,
-    followUps: followUps.length,
+    followUps,
   };
 };
 

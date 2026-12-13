@@ -5,6 +5,7 @@ const { getAssessmentById, getOpenAssessmentByToken } = require("../services/ass
 const ai = require("../services/aiService");
 const codingService = require("../services/codingStageService");
 const { gradeInBackground, gradeAndSummarize } = require("../services/gradingService");
+const { ensureFollowUp, slotsAfter, notAskedDocs } = require("../services/followUps");
 const { HttpError } = require("../middleware/errorHandler");
 const {
   isCodingQuestion,
@@ -28,9 +29,11 @@ const MISCONFIGURED_MSG = "This assessment is misconfigured. Please ask the recr
 
 // ---------- payload builders ----------
 
+// A follow-up the AI hasn't written yet has no prompt: it is sent as null and filled in when the candidate gets there.
+// difficulty, reason, basis and guidance are recruiter-only and are never listed here.
 const questionsForCandidate = (questions, typeOfInterview) =>
   questions.map((q, i) => ({
-    prompt: q.prompt,
+    prompt: q.prompt ?? null,
     options: q.options || null,
     coding: codingService.formatCodingQuestion(q),
     trapClaim: q.trapClaim || null,
@@ -50,8 +53,19 @@ function buildHelperState(attempt, question, typeOfInterview, stage) {
   };
 }
 
-function attemptPayload(attempt, assessment) {
-  const questions = assessment.effectiveQuestions();
+// This candidate's questions, with the AI-written follow-ups filled in. If the stage they are on is a follow-up that
+// hasn't been written yet (they reloaded before it was), write it now so they are never shown an empty question.
+async function questionsWithCurrent(assessment, attempt) {
+  const questions = assessment.questionsFor(attempt);
+  const current = attempt.answers.length;
+  if (questions[current]?.followUp && !questions[current].prompt) {
+    questions[current] = await ensureFollowUp(attempt, questions, current);
+  }
+  return questions;
+}
+
+async function attemptPayload(attempt, assessment) {
+  const questions = await questionsWithCurrent(assessment, attempt);
   const current = attempt.answers.length;
   const { typeOfInterview } = assessment;
 
@@ -136,7 +150,7 @@ async function loadActiveAttempt(req) {
     throw new HttpError(404, "This assessment is no longer available");
   }
 
-  const questions = assessment.effectiveQuestions();
+  const questions = await questionsWithCurrent(assessment, attempt);
   const current = attempt.answers.length;
   if (current >= questions.length) {
     throw new HttpError(409, "All stages are already answered");
@@ -209,7 +223,7 @@ exports.joinAssessment = async (req, res) => {
         startedAt,
         expiresAt,
       });
-      return res.status(201).json(attemptPayload(attempt, assessment));
+      return res.status(201).json(await attemptPayload(attempt, assessment));
     } catch (err) {
       if (err.code !== 11000) throw err;
       attempt = await Attempt.findOne({ assessment: assessment._id, candidate: req.user._id });
@@ -228,7 +242,7 @@ exports.joinAssessment = async (req, res) => {
     throw new HttpError(409, "Time is up. The answers you gave were submitted automatically.");
   }
 
-  return res.json(attemptPayload(attempt, assessment));
+  return res.json(await attemptPayload(attempt, assessment));
 };
 
 // POST /api/attempts/:id/helper
@@ -312,6 +326,13 @@ exports.lockHelper = async (req, res) => {
   res.json({ locked: true });
 };
 
+// The question for `stage` if it is a follow-up: { stage, prompt } for the candidate's screen, else null.
+async function nextStageQuestion(attempt, questions, stage) {
+  if (!questions[stage]?.followUp) return null;
+  const q = await ensureFollowUp(attempt, questions, stage);
+  return { stage, prompt: q.prompt };
+}
+
 // POST /api/attempts/:id/answers
 exports.saveAnswer = async (req, res) => {
   const loaded = await loadActiveAttempt(req);
@@ -353,7 +374,10 @@ exports.saveAnswer = async (req, res) => {
   // grading runs in the background, and submit waits for it or grades whatever is still missing.
   gradeInBackground(updated, questions, current);
 
-  res.json({ saved: true, graded: false });
+  // If a follow-up comes next, the AI writes it now from THIS answer (difficulty chosen from how good the answer was),
+  // so the candidate gets it straight away. If the AI is down it falls back to a standard question, never an error.
+  const next = await nextStageQuestion(updated, questions, current + 1);
+  res.json({ saved: true, graded: false, next });
 };
 
 // POST /api/attempts/:id/skip
@@ -365,15 +389,31 @@ exports.skipQuestion = async (req, res) => {
     throw new HttpError(409, "That isn't the current stage");
   }
 
+  // Skipping a question also skips the follow-ups that would have been written from its answer: there is nothing to
+  // build on. They are scored 0 like any skip and the recruiter sees them marked "not asked".
+  const cascade = questions[current].followUp ? [] : slotsAfter(questions, current);
+  const stages = [current, ...cascade];
+  const now = new Date();
+
   const updated = await Attempt.findOneAndUpdate(
     { _id: attempt._id, submittedAt: { $exists: false }, answers: { $size: current } },
-    { $push: { answers: "", answeredAt: new Date() }, $addToSet: { lockedStages: current, skippedStages: current } },
+    {
+      $push: {
+        answers: { $each: stages.map(() => "") },
+        answeredAt: { $each: stages.map(() => now) },
+        ...(cascade.length ? { followUps: { $each: notAskedDocs(cascade) } } : {}),
+      },
+      $addToSet: { lockedStages: { $each: stages }, skippedStages: { $each: stages } },
+    },
     { returnDocument: "after", projection: "-codeRuns" }
   );
   if (!updated) throw new HttpError(409, "That stage was already answered");
 
-  gradeInBackground(updated, questions, current); // a skip scores 0 without any AI call, but keep one path
-  res.json({ skipped: true });
+  for (const stage of stages) gradeInBackground(updated, questions, stage); // a skip scores 0 without any AI call
+
+  // Skipping a follow-up itself does not skip the ones after it: the next is written from the main answer.
+  const next = await nextStageQuestion(updated, questions, current + stages.length);
+  res.json({ skipped: true, skippedStages: stages.length, next });
 };
 
 // POST /api/attempts/:id/submit

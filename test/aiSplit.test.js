@@ -27,7 +27,7 @@ const attempt = () => ({
   lockedStages: [], helperMessages: [],
 });
 
-const assessmentFor = (type) => ({ typeOfInterview: type, questionSequence: { _id: "s", name: "S", questions }, effectiveQuestions: () => questions });
+const assessmentFor = (type) => ({ typeOfInterview: type, questionSequence: { _id: "s", name: "S", questions }, effectiveQuestions: () => questions, questionsFor: () => questions });
 let type = "SDE";
 fake("models/attempt.js", {
   findOne: () => ({ select: async () => attempt() }),

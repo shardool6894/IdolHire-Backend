@@ -21,6 +21,23 @@ const evaluationSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// A follow-up the AI wrote for THIS candidate at `stage`, from their answer to the question before it. The examiner
+// only chose how many follow-ups there are; everything else here is the AI's. Shown to the recruiter after the test.
+const followUpSchema = new mongoose.Schema(
+  {
+    stage: { type: Number, required: true },
+    prompt: { type: String, maxlength: 2000 }, // the question the candidate saw (empty when notAsked)
+    guidance: { type: String, maxlength: 2000 }, // grading notes, recruiter only
+    difficulty: { type: String, enum: ["easy", "medium", "hard"] }, // chosen from how correct and deep the last answer was
+    reason: { type: String, maxlength: 500 }, // why it was asked ("To test understanding of ...")
+    basis: { type: String, maxlength: 800 }, // the AI's judgement of the answer it built on
+    fallback: { type: Boolean, default: false }, // the AI could not write one, so a standard question was used
+    notAsked: { type: Boolean, default: false }, // not asked because the candidate skipped an earlier question in the group
+    at: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 // One press of "Run" in the code sandbox, kept for the coding data export.
 const codeRunSchema = new mongoose.Schema(
   {
@@ -76,6 +93,7 @@ const attemptSchema = new mongoose.Schema(
     skippedStages: { type: [Number], default: [] },
     lockedStages: { type: [Number], default: [] },
     helperMessages: { type: [helperMessageSchema], default: [] },
+    followUps: { type: [followUpSchema], default: [] }, // see followUpSchema
     testResults: { type: [testResultSchema], default: [] }, // coding stages, one per graded submission
     codeRuns: { type: [codeRunSchema], default: [] }, // sandbox runs (capped at 200 per attempt)
     // Stages where the candidate actually asked the Helper something (only ever AI-enabled stages).

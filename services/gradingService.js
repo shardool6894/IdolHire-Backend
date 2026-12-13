@@ -16,7 +16,7 @@ async function evaluateStageOutcome(attempt, questions, stage) {
   const question = questions[stage];
 
   if (attempt.skippedStages?.includes(stage)) {
-    return { score: 0, rationale: "Question skipped." };
+    return { score: 0, rationale: question?.notAsked ? "Not asked: the candidate skipped the question before it." : "Question skipped." };
   }
   if (isCodingQuestion(question)) {
     return evaluateCodingStage(question, attempt.answers[stage], stage);
@@ -75,7 +75,7 @@ async function gradeStageById(attemptId, stage) {
   if (!attempt || attempt.answers.length <= stage || attempt.evaluations.some((e) => e.stage === stage)) return;
   const assessment = await getAssessmentById(attempt.assessment);
   if (!assessment) return;
-  await gradeStage(attempt, assessment.effectiveQuestions(), stage);
+  await gradeStage(attempt, assessment.questionsFor(attempt), stage);
 }
 
 // Coding stages go through the durable queue when Redis is configured (global cap, retries, survives restarts).
@@ -110,7 +110,7 @@ async function gradeAndSummarize(attemptId) {
   await waitForGrading(attemptId);
   const attempt = await Attempt.findById(attemptId);
   const assessment = await getAssessmentById(attempt.assessment);
-  const questions = assessment.effectiveQuestions();
+  const questions = assessment.questionsFor(attempt);
   const isPureAptitude = questions.length > 0 && questions.every(isMultipleChoice);
 
   for (let stage = 0; stage < attempt.answers.length; stage++) {

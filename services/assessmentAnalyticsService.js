@@ -281,7 +281,7 @@ async function getAttemptDetail(assessment, attemptId, resumeUrl) {
   }));
 
   const candidate = attempt.candidate;
-  const questions = assessment.effectiveQuestions();
+  const questions = assessment.questionsFor(attempt); // follow-ups filled in with what the AI asked this candidate
 
   return {
     proctorEvents,
@@ -314,8 +314,23 @@ async function getAttemptDetail(assessment, attemptId, resumeUrl) {
         section: usesAiSplit(assessment.typeOfInterview) ? sectionOf(questions, i) : null,
         aiUsed: attempt.aiUsedStages.includes(i),
         custom: q.custom === true,
+        // AI follow-up: which main question it follows, how hard the AI judged it should be, why it asked, and what
+        // in the candidate's earlier answer it was based on. null on ordinary questions.
+        followUp: q.followUp
+          ? {
+              of: q.followUpOf + 1,
+              number: q.followUpNumber,
+              of_total: q.followUpTotal,
+              difficulty: q.difficulty ?? null,
+              reason: q.reason ?? null,
+              basis: q.basis ?? null,
+              fallback: q.fallback === true,
+              notAsked: q.notAsked === true,
+              asked: Boolean(q.prompt),
+            }
+          : null,
         followUpOf: Number.isInteger(q.followUpOf) ? q.followUpOf + 1 : null, // main question number this follow-up belongs to
-        prompt: q.prompt,
+        prompt: q.prompt ?? null,
         guidance: q.guidance ?? null,
         axis: q.axis ?? null,
         options: q.options ?? null,

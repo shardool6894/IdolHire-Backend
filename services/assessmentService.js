@@ -2,7 +2,6 @@ const crypto = require("crypto");
 const Assessment = require("../models/assessment");
 const QuestionSequence = require("../models/questionSequence");
 const { HttpError } = require("../middleware/errorHandler");
-const ai = require("./aiService");
 const {
   isInterviewType,
   domainFor,
@@ -15,10 +14,7 @@ const {
   MAX_QUESTIONS,
   buildSlots,
   validateSlots,
-  canHaveFollowUps,
-  validateFollowUps,
-  MAX_FOLLOW_UPS,
-  MAX_TOTAL_QUESTIONS,
+  validateFollowUpCounts,
 } = require("../config/interviewTypes");
 
 const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
@@ -80,7 +76,7 @@ async function loadSequencesForType(typeOfInterview) {
   }
 
   let sequences = await QuestionSequence.find({ domain: domainFor(typeOfInterview) })
-    .select("name questions.aiAllowed questions.prompt questions.axis")
+    .select("name questions.aiAllowed questions.prompt questions.axis questions.options questions.coding.testCases.sample")
     .sort("name")
     .limit(MAX_SEQUENCES)
     .lean();
@@ -93,7 +89,13 @@ async function loadSequencesForType(typeOfInterview) {
     id: s._id,
     name: s.name,
     questions: usesAiSplit(typeOfInterview)
-      ? s.questions.map((q) => ({ prompt: q.prompt, axis: q.axis ?? null, aiAllowed: q.aiAllowed === true }))
+      ? s.questions.map((q) => ({
+          prompt: q.prompt,
+          axis: q.axis ?? null,
+          aiAllowed: q.aiAllowed === true,
+          // Only written questions can have AI follow-ups; the form disables the choice for the others.
+          written: !q.coding && !(q.options?.length > 0),
+        }))
       : undefined,
   }));
 }
@@ -139,84 +141,6 @@ async function resolveMainSlots({ typeOfInterview, questionSequenceId, questionC
   return { sequence, questionCount, overrides, slots: buildSlots(sequence.questions, questionCount, overrides.value) };
 }
 
-// Runs `fn` over `items` with at most `limit` in flight, so one request can't flood the AI service.
-async function mapLimited(items, limit, fn) {
-  const out = new Array(items.length);
-  let next = 0;
-  await Promise.all(
-    Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (next < items.length) {
-        const i = next++;
-        out[i] = await fn(items[i]);
-      }
-    })
-  );
-  return out;
-}
-
-const textList = (v, max) => (Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim().slice(0, 1500)).slice(0, max) : []);
-
-// Drafts follow-up questions for the examiner to approve (nothing is saved here). The body is the assessment form so
-// far (type, sequence, count, own questions) plus `followUpCounts`: how many follow-ups each main question should get,
-// [n for Q1, n for Q2, ...], each 0-4 and free to differ. Only questions with a count above 0 are drafted.
-// With `regenerate` it redoes one main question instead: { index, count (1-4), existing: [approved ones to keep],
-// rejected: [turned-down ones], note }.
-// Resolves to { followUps: [{ index, items: [{ prompt, guidance }] }], failed: [{ index, message }],
-// skipped: [index of a coding / multiple-choice question that was given a count but can't have follow-ups] }.
-async function draftFollowUps(body) {
-  const { typeOfInterview, questionSequenceId, questionCount, customQuestions, regenerate, followUpCounts } = body;
-  if (!isInterviewType(typeOfInterview)) throw new HttpError(400, "Pick an interview type");
-  if (typeof questionSequenceId !== "string" || !OBJECT_ID_RE.test(questionSequenceId)) throw new HttpError(400, "Pick a question sequence");
-  const badCount = (n) => !Number.isInteger(n) || n < 1 || n > MAX_FOLLOW_UPS;
-  if (regenerate && badCount(regenerate.count ?? 1)) throw new HttpError(400, `Follow-ups per question must be a whole number from 1 to ${MAX_FOLLOW_UPS}`);
-  if (!regenerate && !Array.isArray(followUpCounts)) throw new HttpError(400, "Choose how many follow-ups each question should get");
-
-  const { slots } = await resolveMainSlots({ typeOfInterview, questionSequenceId, questionCount, customQuestions });
-  const wanted = regenerate ? [] : slots.map((_, i) => followUpCounts[i] ?? 0);
-  if (wanted.some((n) => !Number.isInteger(n) || n < 0 || n > MAX_FOLLOW_UPS)) {
-    throw new HttpError(400, `Follow-ups per question must be a whole number from 1 to ${MAX_FOLLOW_UPS} (or 0 for none)`);
-  }
-  if (followUpCounts?.length > slots.length) throw new HttpError(400, "followUpCounts has more entries than there are questions");
-
-  const targets = regenerate
-    ? slots.map((slot, index) => ({ slot, index, count: regenerate.count ?? 1 })).filter((t) => t.index === regenerate.index && canHaveFollowUps(t.slot))
-    : slots.map((slot, index) => ({ slot, index, count: wanted[index] })).filter((t) => t.count > 0 && canHaveFollowUps(t.slot));
-  const skipped = regenerate ? [] : slots.map((slot, index) => index).filter((i) => wanted[i] > 0 && !canHaveFollowUps(slots[i]));
-  if (regenerate && !targets.length) throw new HttpError(400, "That question can't have follow-ups");
-  if (!targets.length) throw new HttpError(400, "Choose at least 1 follow-up for a written question");
-
-  const total = slots.length + (regenerate ? 0 : targets.reduce((sum, t) => sum + t.count, 0));
-  if (total > MAX_TOTAL_QUESTIONS) {
-    throw new HttpError(400, `That would make ${total} questions; the most a test can have is ${MAX_TOTAL_QUESTIONS}. Use fewer questions or fewer follow-ups.`);
-  }
-
-  const draft = async ({ slot, index, count }, extra = {}) => {
-    try {
-      return { index, items: await ai.generateFollowUps({ main: slot, count, ...extra }) };
-    } catch (err) {
-      return { index, failed: err.message || "Could not draft follow-ups" };
-    }
-  };
-
-  const results = regenerate
-    ? [
-        await draft(targets[0], {
-          existing: textList(regenerate.existing, MAX_FOLLOW_UPS),
-          rejected: textList(regenerate.rejected, 10),
-          note: typeof regenerate.note === "string" ? regenerate.note.trim().slice(0, 300) : undefined,
-        }),
-      ]
-    : await mapLimited(targets, 4, (t) => draft(t));
-
-  // Only a total failure is an error: a few failed questions can be retried one by one from the form.
-  if (results.every((r) => r.failed)) throw new HttpError(502, results[0].failed);
-  return {
-    followUps: results.filter((r) => r.items).map(({ index, items }) => ({ index, items })),
-    failed: results.filter((r) => r.failed).map(({ index, failed }) => ({ index, message: failed })),
-    skipped,
-  };
-}
-
 async function createAssessment(recruiterId, body) {
   const {
     questionSequenceId,
@@ -243,8 +167,8 @@ async function createAssessment(recruiterId, body) {
 
   const { questionCount, overrides, slots } = await resolveMainSlots({ typeOfInterview, questionSequenceId, questionCount: requestedCount, customQuestions });
 
-  const followUps = validateFollowUps(body.followUps, body.followUpCounts, slots);
-  if (followUps.error) throw new HttpError(400, followUps.error);
+  const followUpCounts = validateFollowUpCounts(body.followUpCounts, slots);
+  if (followUpCounts.error) throw new HttpError(400, followUpCounts.error);
 
   if (typeof aptitudeSequenceId !== "string" || !OBJECT_ID_RE.test(aptitudeSequenceId)) {
     throw new HttpError(400, "Pick an aptitude question set");
@@ -280,8 +204,7 @@ async function createAssessment(recruiterId, body) {
         durationMinutes,
         questionCount,
         questionOverrides: overrides.value,
-        followUpCounts: followUps.counts,
-        followUps: followUps.value,
+        followUpCounts: followUpCounts.value,
         aptitudeQuestions,
         ...schedule.value,
         token: generateToken(),
@@ -319,6 +242,5 @@ module.exports = {
   generateToken,
   listSequencesForType,
   createAssessment,
-  draftFollowUps,
   updateAssessment,
 };

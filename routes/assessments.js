@@ -1,11 +1,7 @@
 const express = require("express");
-const rateLimit = require("../middleware/rateLimit");
-const { HttpError } = require("../middleware/errorHandler");
-const { userKey } = require("../middleware/rateLimitKeys");
 const { validateIdParams } = require("../middleware/validate");
 const {
   createAssessment,
-  draftFollowUps,
   listAssessments,
   updateAssessmentStatus,
   getResults, getDashboard, getComparison, downloadAiInteractionsCsv, downloadCodingCsv, listStudents, downloadResultsCsv,
@@ -27,12 +23,6 @@ router.get("/all/comparison", (req, res, next) => {
   return getComparison(req, res, next);
 });
 router.post("/", createAssessment);
-// Each call can cost one AI request per question, so cap drafting per recruiter.
-const followUpLimiter = rateLimit({
-  name: "assessments-follow-ups", windowMs: 15 * 60 * 1000, limit: 40, keyGenerator: userKey, standardHeaders: true, legacyHeaders: false,
-  handler: (req, res, next) => next(new HttpError(429, "Too many follow-up requests, please try again in a few minutes.")),
-});
-router.post("/follow-ups", followUpLimiter, draftFollowUps);
 router.patch("/:id", updateAssessmentStatus);
 router.get("/:id/dashboard", getDashboard);
 router.get("/:id/comparison", getComparison);
