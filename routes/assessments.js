@@ -1,4 +1,7 @@
 const express = require("express");
+const rateLimit = require("../middleware/rateLimit");
+const { HttpError } = require("../middleware/errorHandler");
+const { receiveQuestionPdf, extractFromPdf } = require("../controllers/questionUpload");
 const { validateIdParams } = require("../middleware/validate");
 const {
   createAssessment,
@@ -23,6 +26,18 @@ router.get("/all/comparison", (req, res, next) => {
   return getComparison(req, res, next);
 });
 router.post("/", createAssessment);
+
+// Each upload costs a model call, so it is capped per recruiter.
+const extractLimiter = rateLimit({
+  name: "assessments-extract",
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user._id),
+  handler: (req, res, next) => next(new HttpError(429, "Too many uploads, please try again later.")),
+});
+router.post("/extract-questions", extractLimiter, receiveQuestionPdf, extractFromPdf);
 router.patch("/:id", updateAssessmentStatus);
 router.get("/:id/dashboard", getDashboard);
 router.get("/:id/comparison", getComparison);

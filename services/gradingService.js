@@ -1,3 +1,4 @@
+const { topicScores } = require("./topicScores");
 const Attempt = require("../models/attempt");
 const { getAssessmentById } = require("./assessmentCache");
 const ProctorEvent = require("../models/proctorEvent");
@@ -167,6 +168,7 @@ async function gradeAndSummarize(attemptId) {
   return {
     overallFeedback: attempt.overallFeedback ?? null,
     improvementAreas: attempt.improvementAreas ?? [],
+    topics: topicScores(questions, attempt),
     flags: { total: flagTotal },
     aiUsage: {
       questionsAsked: attempt.helperMessages.filter((m) => m.role === "candidate").length,

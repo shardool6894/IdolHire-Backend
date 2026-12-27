@@ -4,7 +4,7 @@ const { HttpError } = require("../middleware/errorHandler");
 // Every error thrown here has a user-safe `message` and an HTTP `status` for the controller to relay.
 
 // Grading runs in the background (nobody waits on it) and queues behind the Helper when the model is busy, so give it room.
-const TIMEOUT_MS = { helper: 30_000, evaluate: 300_000, finalize: 300_000, nextq: Number(process.env.FOLLOWUP_TIMEOUT_MS) || 8_000 };
+const TIMEOUT_MS = { helper: 30_000, evaluate: 300_000, finalize: 300_000, nextq: Number(process.env.FOLLOWUP_TIMEOUT_MS) || 8_000, extract: 120_000 };
 
 class AiServiceError extends HttpError {
   constructor(message, status = 502) {
@@ -13,7 +13,8 @@ class AiServiceError extends HttpError {
   }
 }
 
-async function post(path, body, label) {
+// `body` is sent as JSON, or as it is when it is a file (a Buffer) with its `contentType`.
+async function post(path, body, label, contentType) {
   const base = process.env.AI_SERVICE_URL;
   if (!base) throw new AiServiceError("The AI service isn't set up on this server", 503);
 
@@ -21,8 +22,8 @@ async function post(path, body, label) {
   try {
     res = await fetch(`${base.replace(/\/$/, "")}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-ai-key": process.env.AI_SERVICE_KEY || "" },
-      body: JSON.stringify(body),
+      headers: { "content-type": contentType || "application/json", "x-ai-key": process.env.AI_SERVICE_KEY || "" },
+      body: contentType ? body : JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT_MS[label]),
     });
   } catch (err) {
@@ -38,6 +39,8 @@ async function post(path, body, label) {
     console.error(`AI service ${path} -> ${res.status}: ${JSON.stringify(data).slice(0, 300)}`);
     // 503/429 are the service's own "busy, try again" answers, so pass those on.
     const busy = res.status === 503 || res.status === 429;
+    // An upload the service can't use (no text, locked PDF) comes back with a message written for the user.
+    if (contentType && res.status === 400 && data.error) throw new AiServiceError(data.error, 400);
     throw new AiServiceError(busy ? data.error || "The AI service is busy" : "The AI service had a problem", busy ? res.status : 502);
   }
   return data;
@@ -136,4 +139,16 @@ async function nextQuestion({ main, mainAnswer, followUps, number, total }) {
   };
 }
 
-module.exports = { AiServiceError, askHelper, evaluateAnswer, finalizeSession, nextQuestion };
+// Splits a recruiter's question sheet (PDF bytes) into questions: { questions: [{ prompt, guidance }], truncated }.
+async function extractQuestions(pdf) {
+  const data = await post("/questions/extract", pdf, "extract", "application/pdf");
+  if (!Array.isArray(data.questions)) throw new AiServiceError("The AI service returned no questions");
+  return {
+    questions: data.questions
+      .filter((q) => typeof q?.prompt === "string" && q.prompt.trim())
+      .map((q) => ({ prompt: q.prompt.trim(), guidance: typeof q.guidance === "string" ? q.guidance.trim() : "" })),
+    truncated: data.truncated === true,
+  };
+}
+
+module.exports = { AiServiceError, extractQuestions, askHelper, evaluateAnswer, finalizeSession, nextQuestion };

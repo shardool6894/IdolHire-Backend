@@ -82,6 +82,65 @@ const sequences = [
     ],
   },
   
+  // --- NON-SDE SEQUENCE: general manufacturing ---
+  {
+    name: "Manufacturing Sciences",
+    domain: "Manufacturing",
+    sourceMaterial: [
+      "Casting pours molten metal into a mould where it solidifies. Metals shrink as they cool, so risers feed extra metal to thick sections. Common defects are shrinkage cavities, porosity, misruns and cold shuts.",
+      "Forming changes shape by plastic deformation without removing material. Hot working happens above the recrystallisation temperature and cold working below it. Cold working raises strength through strain hardening and lowers ductility.",
+      "Machining removes material as chips. Cutting speed, feed and depth of cut set the material removal rate, surface finish and tool wear. Taylor's tool life equation relates cutting speed and tool life as V times T to the power n equals a constant.",
+      "A tolerance is the permitted variation of a dimension. A fit between a shaft and a hole may be a clearance, transition or interference fit. Process capability compares the spread of a process with the width of its tolerance.",
+      "Heat treatment changes properties through controlled heating and cooling. Annealing softens, quenching hardens steel and tempering restores toughness after quenching.",
+      "Lean manufacturing reduces waste such as waiting, excess inventory, unnecessary movement, overproduction and defects. Root cause analysis looks for the underlying reason a problem happens.",
+    ].join("\n\n"),
+    noAiOrder: [0, 1, 2, 3, 4],
+    aiOrder: [5, 6, 7, 8, 9],
+    extraQuestions: [],
+    questions: [
+      q(
+        "Compare hot working and cold working of metals. When would you choose each?",
+        "Hot working is above the recrystallisation temperature: lower forces, large deformation, poorer finish and tolerance, scale. Cold working is below it: better finish and accuracy, strain hardening raises strength and lowers ductility, may need annealing. Credit a choice tied to part size, accuracy and properties."
+      ),
+      q(
+        "A casting shows a cavity in its thickest section. What is the likely cause and how would you prevent it?",
+        "Shrinkage cavity: the thick section freezes last without liquid feed. Fixes: riser placed and sized to stay molten longer, directional solidification, chills, more even section thickness, pouring temperature control. Credit telling it apart from gas porosity (smooth round voids)."
+      ),
+      q(
+        "How do cutting speed, feed and depth of cut each affect tool life and surface finish in turning?",
+        "Speed affects tool life most (temperature; Taylor VT^n = C), then feed, then depth of cut. Feed and nose radius dominate finish (roughness rises with feed squared). Very low speed can cause built-up edge. Credit the ordering and the reason."
+      ),
+      q(
+        "Explain clearance, transition and interference fits, with one real use of each.",
+        "Clearance: always a gap (rotating shaft in a journal bearing). Interference: always overlap, pressed or shrunk (bearing outer race in a housing, gear on a shaft). Transition: either, for accurate location that can still be taken apart (locating dowel or spigot)."
+      ),
+      q(
+        "Why is steel tempered after quenching, and what happens if this step is skipped?",
+        "Quenching forms hard, brittle martensite with high residual stress. Tempering below the lower critical temperature relieves stress and trades some hardness for toughness. Skipping it risks cracking and brittle failure in service. Higher tempering temperature gives lower hardness, more toughness."
+      ),
+      q(
+        "A machined diameter is drifting toward its upper limit over a shift. How would you investigate and correct it?",
+        "Check measurement first (gauge, temperature), then tool wear, thermal growth of machine or part, offsets, workholding and material. Use a control chart to see the trend; correct with offset or tool change on a rule. Credit a logical order and preventing recurrence."
+      ),
+      q(
+        "A bracket can be made by casting, forging or machining from bar. How would you choose for 50 parts and for 50,000 parts?",
+        "Weigh tooling cost against unit cost, material waste, strength (grain flow in forging), tolerance, finish and lead time. 50 parts: machining, maybe sand casting, little tooling. 50,000: forging or die/investment casting with finish machining. Credit a break-even argument."
+      ),
+      q(
+        "A process has a Cp of 1.5 but a Cpk of 0.8. What does this tell you and what would you do?",
+        "The spread is narrow enough for the tolerance but the mean is off centre, so parts near one limit fall outside. Re-centre the process (offset, setup) before trying to reduce variation; confirm stability with a control chart, then recheck capability."
+      ),
+      q(
+        "A line has one slow station that limits output. Propose how to raise throughput and how you would prove it worked.",
+        "Identify the bottleneck by cycle times and waiting stock; reduce its changeover and downtime, move work to other stations, never starve it, add capacity last. Measure throughput, work in progress, cycle time and first-pass yield before and after."
+      ),
+      q(
+        "A part that passed inspection keeps cracking in service. How would you find the root cause?",
+        "Examine the fracture surface (fatigue marks, brittle or ductile), verify material and heat treatment, check stress raisers, surface finish, residual stress and actual service loads; review the drawing and what inspection does not check. Test a hypothesis before changing the process."
+      ),
+    ],
+  },
+
   // --- APTITUDE SEQUENCE (multiple choice, auto-graded, no Helper) ---
   {
     name: "Aptitude: Quantitative, Logical & Verbal",

@@ -7,6 +7,7 @@ const codingService = require("../services/codingStageService");
 const { gradeInBackground, gradeAndSummarize } = require("../services/gradingService");
 const { ensureFollowUp, slotsAfter, notAskedDocs } = require("../services/followUps");
 const { HttpError } = require("../middleware/errorHandler");
+const { topicScores } = require("../services/topicScores");
 const {
   isCodingQuestion,
   sequenceMatchesType,
@@ -450,14 +451,16 @@ exports.submitAttempt = async (req, res) => {
 // The feedback after a submit. AI grading can lag behind (provider rate limits), so the results screen asks
 // again every few seconds until `ready` instead of the submit request holding the candidate.
 exports.getSummary = async (req, res) => {
-  const attempt = await findCandidateAttempt(req, "submittedAt overallFeedback improvementAreas helperMessages aiTokensUsed");
+  const attempt = await findCandidateAttempt(req, "assessment submittedAt overallFeedback improvementAreas helperMessages aiTokensUsed answers evaluations followUps");
   if (!attempt.submittedAt) throw new HttpError(409, "This attempt hasn't been submitted");
   const flagTotal = await ProctorEvent.countDocuments({ attempt: attempt._id, type: { $ne: "window_focus" } });
+  const assessment = attempt.overallFeedback ? await getAssessmentById(attempt.assessment) : null;
   res.json({
     ready: Boolean(attempt.overallFeedback),
     results: {
       overallFeedback: attempt.overallFeedback ?? null,
       improvementAreas: attempt.improvementAreas ?? [],
+      topics: assessment ? topicScores(assessment.questionsFor(attempt), attempt) : [],
       flags: { total: flagTotal },
       aiUsage: { questionsAsked: attempt.helperMessages.filter((m) => m.role === "candidate").length, tokensUsed: attempt.aiTokensUsed ?? 0 },
     },

@@ -102,22 +102,40 @@ async function loadSequencesForType(typeOfInterview) {
 
 // The main written questions of an assessment, before follow-ups: loads the sequence, checks it fits the interview
 // type and the requested count, applies the recruiter's own questions. Shared by create and follow-up drafting.
+// "Custom PDF" in the form: a test made only of the recruiter's own questions. Every assessment needs a sequence, so
+// each interview type gets one with no questions and no Helper material, created the first time it is used.
+// It has nothing seeded, so the list of sequences leaves it out and every slot must be supplied.
+const CUSTOM_SEQUENCE = "custom";
+async function customSequence(typeOfInterview) {
+  return QuestionSequence.findOneAndUpdate(
+    { name: `Custom PDF (${typeOfInterview})` },
+    { $setOnInsert: { domain: domainFor(typeOfInterview), questions: [] } },
+    { upsert: true, returnDocument: "after" }
+  )
+    .select("domain questions")
+    .lean();
+}
+
 async function resolveMainSlots({ typeOfInterview, questionSequenceId, questionCount: requestedCount, customQuestions }) {
-  const sequence = await QuestionSequence.findById(questionSequenceId).select("domain questions").lean();
+  const custom = questionSequenceId === CUSTOM_SEQUENCE;
+  if (custom && !usesAiSplit(typeOfInterview)) throw new HttpError(400, "Pick a question sequence");
+  const sequence = custom
+    ? await customSequence(typeOfInterview)
+    : await QuestionSequence.findById(questionSequenceId).select("domain questions").lean();
   if (!sequence) throw new HttpError(404, "Question sequence not found");
 
   if (!sequenceMatchesType(sequence, typeOfInterview)) {
     throw new HttpError(400, `That question sequence is for ${sequence.domain} interviews and can't be used in a ${typeOfInterview} assessment`);
   }
 
-  if (usesAiSplit(typeOfInterview)) {
+  if (usesAiSplit(typeOfInterview) && !custom) {
     const problem = validateSlots(buildSlots(sequence.questions, sequence.questions.length));
     if (problem) {
       throw new HttpError(400, `That question sequence can't be used for a ${typeOfInterview} interview: ${problem}`);
     }
   }
 
-  const questionCount = requestedCount ?? sequence.questions.length;
+  const questionCount = requestedCount ?? (custom ? customQuestions?.length : sequence.questions.length);
   if (!Number.isInteger(questionCount) || questionCount < 1 || questionCount > MAX_QUESTIONS) {
     throw new HttpError(400, `Number of questions must be a whole number from 1 to ${MAX_QUESTIONS}`);
   }
@@ -155,7 +173,7 @@ async function createAssessment(recruiterId, body) {
   if (!isInterviewType(typeOfInterview)) {
     throw new HttpError(400, "Pick an interview type");
   }
-  if (typeof questionSequenceId !== "string" || !OBJECT_ID_RE.test(questionSequenceId)) {
+  if (questionSequenceId !== CUSTOM_SEQUENCE && (typeof questionSequenceId !== "string" || !OBJECT_ID_RE.test(questionSequenceId))) {
     throw new HttpError(400, "Pick a question sequence");
   }
   if (!Number.isInteger(durationMinutes) || durationMinutes < 1 || durationMinutes > MAX_MINUTES) {
@@ -165,7 +183,7 @@ async function createAssessment(recruiterId, body) {
   const schedule = parseSchedule(body);
   if (schedule.error) throw new HttpError(400, schedule.error);
 
-  const { questionCount, overrides, slots } = await resolveMainSlots({ typeOfInterview, questionSequenceId, questionCount: requestedCount, customQuestions });
+  const { sequence, questionCount, overrides, slots } = await resolveMainSlots({ typeOfInterview, questionSequenceId, questionCount: requestedCount, customQuestions });
 
   const followUpCounts = validateFollowUpCounts(body.followUpCounts, slots);
   if (followUpCounts.error) throw new HttpError(400, followUpCounts.error);
@@ -200,7 +218,7 @@ async function createAssessment(recruiterId, body) {
       const assessment = await Assessment.create({
         recruiter: recruiterId,
         typeOfInterview,
-        questionSequence: questionSequenceId,
+        questionSequence: sequence._id,
         durationMinutes,
         questionCount,
         questionOverrides: overrides.value,
