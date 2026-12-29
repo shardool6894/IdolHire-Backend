@@ -10,6 +10,7 @@ Module._load = function (req, ...a) {
     class Schema {
       constructor(def) { this.def = def; this.methods = {}; }
       index() { return this; }
+      pre() { return this; }
     }
     Schema.Types = { ObjectId: "ObjectId" };
     return { Schema, models: {}, model: (name, schema) => ({ schema, findOne: () => Object.assign(Promise.resolve(null), { select: async () => null }), findOneAndUpdate: async () => ({}), create: async (d) => (created.push(d), { id: "u1", role: d.role, toPublic: () => ({ name: d.name }) }) }) };
