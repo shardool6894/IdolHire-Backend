@@ -65,7 +65,9 @@ const userSchema = new mongoose.Schema(
     // to backfill accounts created before this was required.
     name: { type: String, required: true, trim: true, maxlength: 100 },
     avatar: { type: String },
-    role: { type: String, enum: ["recruiter", "candidate"], required: true },
+    role: { type: String, enum: ["recruiter", "candidate", "admin"], required: true },
+    // Recruiters only: an admin must approve a new account. Absent = created before approval existed (allowed).
+    recruiterStatus: { type: String, enum: ["pending", "approved", "rejected"] },
     authProvider: { type: String, enum: ["local", "google"], required: true },
     // Candidates only. Absent until they save their profile or upload a resume.
     profile: { type: profileSchema, default: undefined },
@@ -88,6 +90,11 @@ const userSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// Every new recruiter starts unapproved, however the account is created.
+userSchema.pre("validate", function () {
+  if (this.isNew && this.role === "recruiter" && !this.recruiterStatus) this.recruiterStatus = "pending";
+});
+
 // Only these fields ever leave the server.
 userSchema.methods.toPublic = function () {
   return {
@@ -96,6 +103,7 @@ userSchema.methods.toPublic = function () {
     name: this.name,
     avatar: this.avatar,
     role: this.role,
+    ...(this.role === "recruiter" && { recruiterStatus: this.recruiterStatus || "approved" }),
   };
 };
 

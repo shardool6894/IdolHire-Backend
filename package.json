@@ -9,6 +9,7 @@
     "dev": "nodemon server.js",
     "merge-profiles": "node scripts/mergeProfilesIntoUsers.js",
     "seed": "node scripts/seed.js",
+    "create-admin": "node scripts/createAdmin.js",
     "audit": "node scripts/auditAssessments.js",
     "test": "node --test",
     "lint": "eslint ."

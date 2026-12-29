@@ -99,8 +99,8 @@ async function authenticate(req, res, next, cached) {
       }
     }
 
-    // Recruiters: the token's session id must still be on the account (logout/reset/linking remove it).
-    if (user.role === "recruiter") {
+    // Recruiters and admins: the token's session id must still be on the account (logout/reset/linking remove it).
+    if (user.role !== "candidate") {
       if (!payload.sid || !user.recruiterSessions?.some((s) => s.id === payload.sid)) {
         throw new HttpError(401, "This session is no longer active.", "SESSION_INVALID");
       }
@@ -122,7 +122,12 @@ async function authenticate(req, res, next, cached) {
 // Use after requireAuth, e.g. router.get("/x", requireAuth, requireRole("recruiter"), handler)
 const requireRole =
   (...roles) =>
-  (req, res, next) =>
-    roles.includes(req.user?.role) ? next() : next(new HttpError(403, "Forbidden"));
+  (req, res, next) => {
+    if (!roles.includes(req.user?.role)) return next(new HttpError(403, "Forbidden"));
+    if (req.user.role === "recruiter" && ["pending", "rejected"].includes(req.user.recruiterStatus)) {
+      return next(new HttpError(403, "Your recruiter account is not approved.", "RECRUITER_NOT_APPROVED"));
+    }
+    next();
+  };
 
 module.exports = { tabIdOf, SESSION_IDLE_MS, COOKIE_NAME, requireAuth, requireAuthFast, requireRole, invalidateUser };

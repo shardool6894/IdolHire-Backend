@@ -14,7 +14,8 @@ const { sendMail, isConfigured: mailConfigured } = require("../services/mailer")
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
-const ROLES = ["recruiter", "candidate"];
+const ROLES = ["recruiter", "candidate"]; // what anyone can sign up as
+const LOGIN_ROLES = [...ROLES, "admin"]; // admins are created with scripts/createAdmin.js, password login only
 const EMAIL_RE = /^[^\s@]+@([a-z0-9-]+\.)+[a-z]{2,}$/i;
 const SESSION_DAYS = 7;
 const MAX_NAME = 100;
@@ -64,7 +65,7 @@ const startSession = trackLogin(async function startSession(req, res, user, stat
     // (services/sessionLog.js) does not have to read it back from the database.
     user.session = { id: sid, lastSeenAt: now, loggedInAt: now, ...(tab && { tab }) };
   }
-  if (user.role === "recruiter") {
+  if (user.role !== "candidate") {
     await User.updateOne({ _id: user._id }, { $push: { recruiterSessions: { $each: [{ id: sid, createdAt: new Date() }], $slice: -10 } } });
   }
   invalidateUser(user._id); // the new session id must be visible to the very next request (cached auth)
@@ -145,7 +146,7 @@ exports.register = async (req, res) => {
 exports.login = async (req, res) => {
   const { email, password, role } = req.body;
 
-  if (!isString(email) || !isString(password) || !ROLES.includes(role)) {
+  if (!isString(email) || !isString(password) || !LOGIN_ROLES.includes(role)) {
     throw new HttpError(400, "Email, password and role are required");
   }
   // Same caps as signup: nothing longer can be a real credential, and it keeps bcrypt and the DB lookup cheap.
