@@ -11,7 +11,7 @@ const call = async (buffer) => {
 
 test("rejects a missing file and a file that is not a PDF", async () => {
   await assert.rejects(call(undefined), { status: 400 });
-  await assert.rejects(call(Buffer.from("plain text")), { status: 400, message: "That file isn't a PDF" });
+  await assert.rejects(call(Buffer.from("plain text")), { status: 400, message: "Upload a PDF, JPG or PNG" });
 });
 
 test("sends the PDF bytes to the AI service and returns its questions", async (t) => {
@@ -21,7 +21,7 @@ test("sends the PDF bytes to the AI service and returns its questions", async (t
     seen.push({ url, options });
     return Response.json({ questions: [{ prompt: " What is casting? ", guidance: "" }], truncated: false });
   });
-  assert.deepStrictEqual(await call(pdf), { questions: [{ prompt: "What is casting?", guidance: "" }], truncated: false });
+  assert.deepStrictEqual(await call(pdf), { questions: [{ prompt: "What is casting?", guidance: "", options: [], correctIndex: null }], truncated: false });
   assert.strictEqual(seen[0].url, "http://ai.test/questions/extract");
   assert.strictEqual(seen[0].options.headers["content-type"], "application/pdf");
   assert.strictEqual(seen[0].options.body, pdf);

@@ -7,7 +7,6 @@ const {
   domainFor,
   sequenceMatchesType,
   APTITUDE_DOMAIN,
-  MAX_APTITUDE_QUESTIONS,
   isMultipleChoice,
   usesAiSplit,
   validateQuestionOverrides,
@@ -168,6 +167,7 @@ async function createAssessment(recruiterId, body) {
     aptitudeSequenceId,
     questionCount: requestedCount,
     aptitudeCount: requestedApt,
+    customAptitude = [],
   } = body;
 
   if (!isInterviewType(typeOfInterview)) {
@@ -199,13 +199,21 @@ async function createAssessment(recruiterId, body) {
   const aptPool = aptSeq.questions.filter(
     (q) => isMultipleChoice(q) && Number.isInteger(q.correctIndex) && q.correctIndex < q.options.length
   );
-  const maxApt = Math.min(aptPool.length, MAX_APTITUDE_QUESTIONS);
-  const aptitudeCount = requestedApt ?? aptPool.length;
-  if (!Number.isInteger(aptitudeCount) || aptitudeCount < 1 || aptitudeCount > maxApt) {
-    throw new HttpError(400, `Aptitude questions must be a whole number from 1 to ${maxApt}`);
+  const validCustom = (q) =>
+    typeof q?.prompt === "string" && q.prompt.trim() && q.prompt.length <= 2000 &&
+    Array.isArray(q.options) && q.options.length >= 2 && q.options.length <= 8 &&
+    q.options.every((o) => typeof o === "string" && o.trim() && o.length <= 500) &&
+    Number.isInteger(q.correctIndex) && q.correctIndex >= 0 && q.correctIndex < q.options.length;
+  if (!Array.isArray(customAptitude) || !customAptitude.every(validCustom)) {
+    throw new HttpError(400, "Each scanned MCQ needs text, 2 to 8 options and a correct answer");
   }
+  const aptitudeCount = requestedApt ?? aptPool.length;
+  if (!Number.isInteger(aptitudeCount) || aptitudeCount < 0 || aptitudeCount > aptPool.length) {
+    throw new HttpError(400, `This set has ${aptPool.length} aptitude questions`);
+  }
+  if (aptitudeCount + customAptitude.length < 1) throw new HttpError(400, "Add at least one aptitude question");
 
-  const aptitudeQuestions = aptPool.slice(0, aptitudeCount).map((q) => ({
+  const aptitudeQuestions = [...aptPool.slice(0, aptitudeCount), ...customAptitude].map((q) => ({
     prompt: q.prompt,
     options: q.options,
     correctIndex: q.correctIndex,

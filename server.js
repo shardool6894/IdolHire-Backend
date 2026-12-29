@@ -82,6 +82,8 @@ app.use(
 // CSRF: state-changing requests must come from one of our frontends (Origin/Referer check).
 app.use(originGuard);
 // 4000 characters of non-ASCII text can be ~12 KB once encoded, so 10kb was too tight for answers.
+// A test with many scanned MCQs is a large body; only this route gets the bigger limit.
+app.post("/api/assessments", express.json({ limit: "2mb" }));
 app.use(express.json({ limit: "32kb" }));
 // Express 5 leaves req.body undefined when a request has no JSON body; handlers destructure it.
 app.use((req, res, next) => {

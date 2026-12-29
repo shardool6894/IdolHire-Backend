@@ -140,13 +140,18 @@ async function nextQuestion({ main, mainAnswer, followUps, number, total }) {
 }
 
 // Splits a recruiter's question sheet (PDF bytes) into questions: { questions: [{ prompt, guidance }], truncated }.
-async function extractQuestions(pdf) {
-  const data = await post("/questions/extract", pdf, "extract", "application/pdf");
+async function extractQuestions(pdf, type = "application/pdf") {
+  const data = await post("/questions/extract", pdf, "extract", type);
   if (!Array.isArray(data.questions)) throw new AiServiceError("The AI service returned no questions");
   return {
     questions: data.questions
       .filter((q) => typeof q?.prompt === "string" && q.prompt.trim())
-      .map((q) => ({ prompt: q.prompt.trim(), guidance: typeof q.guidance === "string" ? q.guidance.trim() : "" })),
+      .map((q) => ({
+        prompt: q.prompt.trim(),
+        guidance: typeof q.guidance === "string" ? q.guidance.trim() : "",
+        options: Array.isArray(q.options) ? q.options.filter((o) => typeof o === "string") : [],
+        correctIndex: Number.isInteger(q.correctIndex) ? q.correctIndex : null,
+      })),
     truncated: data.truncated === true,
   };
 }
